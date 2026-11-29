@@ -129,6 +129,8 @@ export interface TargetTimingRecord {
   countedInDenominator: boolean;
   won?: boolean;
   lastFailureReason?: string;
+  lastFailureLtv?: number;
+  lastFailureNetUsd?: number;
   consecutiveSameFailures: number;
   backoffUntilMs: number;
   backoffUntilIso?: string;
@@ -823,9 +825,49 @@ export class LiquidationExecutor {
     }
 
     const now = Date.now();
+
+    // 1) Local pre-check BEFORE recentlyAttempted.set and trackUniqueTargetAndStaleness
+    const grossBonusUsd = candidate.expectedCollateralUsd - candidate.repayUsd;
+    const protocolFeeUsd =
+      (grossBonusUsd * (candidate.protocolLiquidationFeePct ?? 0)) / 100;
+    const flashFeeUsd = 0; // Jupiter Lend flashloan fee = 0%
+    const estSwapCostUsd =
+      candidate.debtMint === candidate.collateralMint
+        ? 0
+        : candidate.expectedCollateralUsd * 0.0005;
+    const estTipLamports = Math.max(
+      MIN_JITO_TIP_LAMPORTS,
+      Math.ceil(this.latestJitoP50Lamports * 1.15)
+    );
+    const estTipUsd = (estTipLamports / 1e9) * this.solPriceUsd;
+    const estNetPreCheckUsd =
+      grossBonusUsd - protocolFeeUsd - flashFeeUsd - estSwapCostUsd - estTipUsd;
+    if (estNetPreCheckUsd < this.config.minProfitUsd) {
+      if (this.config.dryRun) {
+        this.paperStats.failureHistogram["local_precheck_below_min"] =
+          (this.paperStats.failureHistogram["local_precheck_below_min"] ?? 0) + 1;
+        this.savePaperStats();
+      }
+      return true;
+    }
+
+    const currentLtv = candidate.protocol === "Kamino" ? candidate.kaminoLtv : undefined;
     const existingTiming = this.paperStats.targetTimings[candidate.targetId];
     if (existingTiming && existingTiming.backoffUntilMs > now) {
-      return false;
+      const ltvRose =
+        currentLtv !== undefined &&
+        existingTiming.lastFailureLtv !== undefined &&
+        currentLtv - existingTiming.lastFailureLtv >= 0.005;
+      const netRose =
+        existingTiming.lastFailureNetUsd !== undefined &&
+        estNetPreCheckUsd - existingTiming.lastFailureNetUsd >= 0.25;
+      if (ltvRose || netRose) {
+        existingTiming.backoffUntilMs = 0;
+        existingTiming.backoffUntilIso = undefined;
+        existingTiming.consecutiveSameFailures = 0;
+      } else {
+        return false;
+      }
     }
 
     const lastAttempt = this.recentlyAttempted.get(candidate.targetId) ?? 0;
@@ -842,30 +884,6 @@ export class LiquidationExecutor {
     await this.enforceKillSwitch(`pre-execution (${candidate.targetId})`);
     const solUsd = await this.refreshSolUsdPrice();
 
-    // B) Local pre-check BEFORE any Jupiter quote or simulation
-    const grossBonusUsd = candidate.expectedCollateralUsd - candidate.repayUsd;
-    const protocolFeeUsd =
-      (candidate.repayUsd * (candidate.protocolLiquidationFeePct ?? 0)) / 100;
-    const flashFeeUsd = 0; // Jupiter Lend flashloan fee = 0%
-    const estSwapCostUsd =
-      candidate.debtMint === candidate.collateralMint
-        ? 0
-        : candidate.expectedCollateralUsd * 0.0005;
-    const estTipLamports = Math.max(
-      MIN_JITO_TIP_LAMPORTS,
-      Math.ceil(this.latestJitoP50Lamports * 1.15)
-    );
-    const estTipUsd = (estTipLamports / 1e9) * solUsd;
-    const estNetPreCheckUsd =
-      grossBonusUsd - protocolFeeUsd - flashFeeUsd - estSwapCostUsd - estTipUsd;
-    if (estNetPreCheckUsd < this.config.minProfitUsd) {
-      if (this.config.dryRun) {
-        this.paperStats.skippedUnprofitableOrReverted += 1;
-        this.recordTargetFailure(candidate.targetId, "local_precheck_below_min", now);
-      }
-      return true;
-    }
-
     try {
       // Pass 1: Assemble single-tx atomic bundle (with profit-funded Jito tip + jitodontfront)
       // using initial compute unit ceiling to measure exact unitsConsumed.
@@ -881,7 +899,13 @@ export class LiquidationExecutor {
           } else {
             this.paperStats.skippedUnprofitableOrReverted += 1;
           }
-          this.recordTargetFailure(candidate.targetId, this.lastAssemblySkipReason, now);
+          this.recordTargetFailure(
+            candidate.targetId,
+            this.lastAssemblySkipReason,
+            now,
+            currentLtv,
+            estNetPreCheckUsd
+          );
         }
         return true;
       }
@@ -899,7 +923,9 @@ export class LiquidationExecutor {
           this.recordTargetFailure(
             candidate.targetId,
             this.extractSimRevertReason(sim1.logs, sim1.err),
-            now
+            now,
+            currentLtv,
+            estNetPreCheckUsd
           );
         }
         return true;
@@ -923,7 +949,13 @@ export class LiquidationExecutor {
       if (!profitable) {
         if (this.config.dryRun) {
           this.paperStats.skippedUnprofitableOrReverted += 1;
-          this.recordTargetFailure(candidate.targetId, "bonus_below_min_profit", now);
+          this.recordTargetFailure(
+            candidate.targetId,
+            "bonus_below_min_profit",
+            now,
+            currentLtv,
+            estNetPreCheckUsd
+          );
         }
         await this.notifier.notifySimulation({
           protocol: candidate.protocol,
@@ -954,7 +986,13 @@ export class LiquidationExecutor {
           } else {
             this.paperStats.skippedUnprofitableOrReverted += 1;
           }
-          this.recordTargetFailure(candidate.targetId, this.lastAssemblySkipReason, now);
+          this.recordTargetFailure(
+            candidate.targetId,
+            this.lastAssemblySkipReason,
+            now,
+            currentLtv,
+            estNetPreCheckUsd
+          );
         }
         return true;
       }
@@ -972,7 +1010,9 @@ export class LiquidationExecutor {
           this.recordTargetFailure(
             candidate.targetId,
             this.extractSimRevertReason(sim2.logs, sim2.err),
-            now
+            now,
+            currentLtv,
+            estNetPreCheckUsd
           );
         }
         return true;
@@ -1086,7 +1126,13 @@ export class LiquidationExecutor {
         const errReason = /429|too many requests/i.test(message)
           ? "rpc_429"
           : `error:${message.slice(0, 60)}`;
-        this.recordTargetFailure(candidate.targetId, errReason, now);
+        this.recordTargetFailure(
+          candidate.targetId,
+          errReason,
+          now,
+          currentLtv,
+          estNetPreCheckUsd
+        );
       }
       console.error(`[Executor] Error handling ${candidate.targetId}: ${message}`);
       await this.enforceKillSwitch(`error-recovery (${candidate.targetId})`);
@@ -1146,12 +1192,20 @@ export class LiquidationExecutor {
     this.savePaperStats();
   }
 
-  private recordTargetFailure(targetId: string, reason: string, now: number): void {
+  private recordTargetFailure(
+    targetId: string,
+    reason: string,
+    now: number,
+    currentLtv?: number,
+    currentNetUsd?: number
+  ): void {
     this.paperStats.failureHistogram[reason] =
       (this.paperStats.failureHistogram[reason] ?? 0) + 1;
 
     const timing = this.paperStats.targetTimings[targetId];
     if (timing) {
+      if (currentLtv !== undefined) timing.lastFailureLtv = currentLtv;
+      if (currentNetUsd !== undefined) timing.lastFailureNetUsd = currentNetUsd;
       if (timing.lastFailureReason === reason) {
         timing.consecutiveSameFailures += 1;
       } else {
