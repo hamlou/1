@@ -1257,6 +1257,14 @@ export class LiquidationExecutor {
     if (candidate.protocol === "JupiterLend") {
       return "Jupiter Lend";
     }
+    const extraName = (candidate as unknown as { kaminoMarketName?: string }).kaminoMarketName;
+    if (
+      extraName &&
+      candidate.kaminoMarketAddress !== KAMINO_DEFAULT_MAIN_MARKET &&
+      candidate.kaminoMarketAddress !== KAMINO_JLP_MARKET
+    ) {
+      return extraName;
+    }
     if (candidate.kaminoMarketAddress === KAMINO_DEFAULT_MAIN_MARKET) {
       return "Kamino Main";
     }

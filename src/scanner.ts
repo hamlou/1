@@ -27,6 +27,7 @@ import {
   type GetProgramAccountsDatasizeFilter,
   type GetProgramAccountsMemcmpFilter,
 } from "@solana/kit";
+import { MintLayout } from "@solana/spl-token";
 import { PublicKey } from "@solana/web3.js";
 import BN from "bn.js";
 import bs58 from "bs58";
@@ -36,6 +37,8 @@ import {
   BotConfig,
   getAllowedToken,
   isAllowedTokenMint,
+  KAMINO_DEFAULT_MAIN_MARKET,
+  KAMINO_JLP_MARKET,
   USDC_MINT,
 } from "./config.js";
 import { RpcManager } from "./rpc-manager.js";
@@ -89,10 +92,14 @@ interface AccrualWatchItem {
 
 interface KaminoMarketState {
   marketAddress: string;
+  marketName: string;
+  isExtraMarket: boolean;
   market: KaminoMarket;
   lastReloadMs: number;
   lastDiscoveryMs: number;
+  nextDiscoveryAtMs: number;
   lastScannedSlot?: number;
+  totalIndexedAccounts: number;
   isDiscovering: boolean;
   watchlistPubkeys: Set<Address>;
 }
@@ -122,6 +129,10 @@ export class PositionScanner {
 
   private kaminoMarkets = new Map<string, KaminoMarketState>();
   private kaminoDiscoveryInFlight = false;
+  private extraKaminoMarketAddresses: string[] = [];
+  private extraKaminoMarketNames = new Map<string, string>();
+  private extraKaminoStaggerMs = new Map<string, number>();
+  private rpcMarketMetricsTimer: ReturnType<typeof setInterval> | null = null;
 
   // Hot Pyth/Oracle WebSocket state for PRE_STAGED (HF < 1.02) accounts
   private hotWs: WebSocket | null = null;
@@ -168,7 +179,22 @@ export class PositionScanner {
     this.hotWsDisconnectedSinceMs = Date.now();
     this.lastAccrualTickAtMs = Date.now();
     this.connectHotWs();
-    void this.logKaminoMarketsStartupTable().catch(() => {});
+    void this.qualifyAndEnableExtraKaminoMarkets().catch((err) => {
+      console.warn(
+        "[Boot:KaminoExtraMarkets] Qualification skipped:",
+        err instanceof Error ? err.message : String(err)
+      );
+    });
+    if (!this.rpcMarketMetricsTimer) {
+      this.rpcMarketMetricsTimer = setInterval(() => {
+        if (this.kaminoMarkets.size === 0) return;
+        const summary = Array.from(this.kaminoMarkets.values())
+          .map((s) => `${s.marketName}=${s.totalIndexedAccounts}(watch=${s.watchlistPubkeys.size})`)
+          .join(", ");
+        console.log(`[RPC:Metrics] MarketObligations: ${summary}`);
+      }, 300_000);
+      this.rpcMarketMetricsTimer.unref?.();
+    }
     if (!this.accrualTimer) {
       this.accrualTimer = setInterval(() => {
         void this.runAccrualSniperTick();
@@ -179,7 +205,12 @@ export class PositionScanner {
     }
   }
 
-  private async logKaminoMarketsStartupTable(): Promise<void> {
+  private async qualifyAndEnableExtraKaminoMarkets(): Promise<void> {
+    if (this.config.maxExtraMarkets <= 0) {
+      console.log("[Boot:KaminoExtraMarkets] Disabled (MAX_EXTRA_MARKETS=0).");
+      return;
+    }
+
     const res = await fetch(
       "https://api.kamino.finance/v2/kamino-market?programId=KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD"
     );
@@ -190,62 +221,250 @@ export class PositionScanner {
     }>;
     if (!Array.isArray(markets) || markets.length === 0) return;
 
-    const scannedSet = new Set(this.config.kaminoMarketAddresses);
-    const rows: Array<{
-      scanned: boolean;
+    const alreadyScanned = new Set(this.config.kaminoMarketAddresses);
+    const candidates = markets.filter(
+      (m) => m.lendingMarket && !alreadyScanned.has(m.lendingMarket)
+    );
+
+    type ReserveMetric = {
+      liquidityToken?: string;
+      liquidityTokenMint?: string;
+      totalSupply?: string | number;
+      totalBorrowUsd?: string | number;
+      totalSupplyUsd?: string | number;
+    };
+
+    const rejected: Array<{ name: string; reason: string }> = [];
+    const passedTvlAndObs: Array<{
       name: string;
       address: string;
-      reserves: number;
       borrowTvlUsd: number;
+      obligations: number;
+      reserveCount: number;
+      reservesToCheck: Array<{
+        symbol: string;
+        mint: string;
+        priceUsd: number;
+      }>;
     }> = [];
 
-    for (let i = 0; i < markets.length; i += 8) {
-      const batch = markets.slice(i, i + 8);
-      const settled = await Promise.all(
+    // Step 1: reserves/metrics -> borrowTVL >= $1M
+    const tvlPassed: Array<{
+      name: string;
+      address: string;
+      borrowTvlUsd: number;
+      items: ReserveMetric[];
+    }> = [];
+
+    for (let i = 0; i < candidates.length; i += 8) {
+      const batch = candidates.slice(i, i + 8);
+      await Promise.all(
         batch.map(async (m) => {
-          const addr = m.lendingMarket ?? "";
-          if (!addr) return null;
-          let borrowTvlUsd = 0;
-          let reserves = 0;
+          const addr = m.lendingMarket!;
+          const name = (m.name ?? addr.slice(0, 8)).trim();
           try {
             const mr = await fetch(
               `https://api.kamino.finance/kamino-market/${addr}/reserves/metrics`
             );
-            if (mr.ok) {
-              const items = (await mr.json()) as Array<{ totalBorrowUsd?: string | number }>;
-              if (Array.isArray(items)) {
-                reserves = items.length;
-                for (const it of items) {
-                  const v = Number(it.totalBorrowUsd ?? 0);
-                  if (Number.isFinite(v)) borrowTvlUsd += v;
-                }
-              }
+            if (!mr.ok) {
+              rejected.push({ name, reason: `metrics HTTP ${mr.status}` });
+              return;
             }
+            const items = (await mr.json()) as ReserveMetric[];
+            let borrowTvlUsd = 0;
+            for (const it of items) {
+              const v = Number(it.totalBorrowUsd ?? 0);
+              if (Number.isFinite(v)) borrowTvlUsd += v;
+            }
+            if (borrowTvlUsd < 1_000_000) {
+              rejected.push({
+                name,
+                reason: `borrowTVL $${Math.round(borrowTvlUsd).toLocaleString("en-US")} < $1M`,
+              });
+              return;
+            }
+            tvlPassed.push({ name, address: addr, borrowTvlUsd, items });
           } catch {
-            // Keep 0 on transient HTTP failure
+            rejected.push({ name, reason: "metrics fetch error" });
           }
-          return {
-            scanned: scannedSet.has(addr),
-            name: (m.name ?? "Unknown").trim(),
-            address: addr,
-            reserves,
-            borrowTvlUsd,
-          };
         })
       );
-      for (const r of settled) {
-        if (r) rows.push(r);
+    }
+
+    // Step 2: metrics/history -> latest obligations >= 20
+    for (let i = 0; i < tvlPassed.length; i += 6) {
+      const batch = tvlPassed.slice(i, i + 6);
+      await Promise.all(
+        batch.map(async (m) => {
+          try {
+            const hr = await fetch(
+              `https://api.kamino.finance/kamino-market/${m.address}/metrics/history`
+            );
+            if (!hr.ok) {
+              rejected.push({ name: m.name, reason: `history HTTP ${hr.status}` });
+              return;
+            }
+            const hist = (await hr.json()) as Array<{
+              metrics?: { obligations?: number };
+            }>;
+            const latest = Array.isArray(hist) && hist.length > 0 ? hist[hist.length - 1] : null;
+            const obligations = Number(latest?.metrics?.obligations ?? 0);
+            if (obligations < 20) {
+              rejected.push({ name: m.name, reason: `obligations=${obligations} < 20` });
+              return;
+            }
+
+            const reservesToCheck: Array<{ symbol: string; mint: string; priceUsd: number }> = [];
+            for (const it of m.items) {
+              const bUsd = Number(it.totalBorrowUsd ?? 0);
+              const sUsd = Number(it.totalSupplyUsd ?? 0);
+              const sup = Number(it.totalSupply ?? 0);
+              if (bUsd < 100_000 && sUsd < 100_000) continue;
+              const mint = it.liquidityTokenMint ?? "";
+              if (!mint || mint === USDC_MINT.toBase58()) continue;
+              const priceUsd = sup > 0 && sUsd > 0 ? sUsd / sup : 0;
+              reservesToCheck.push({
+                symbol: (it.liquidityToken ?? mint.slice(0, 6)).trim(),
+                mint,
+                priceUsd,
+              });
+            }
+
+            passedTvlAndObs.push({
+              name: m.name,
+              address: m.address,
+              borrowTvlUsd: m.borrowTvlUsd,
+              obligations,
+              reserveCount: m.items.length,
+              reservesToCheck,
+            });
+          } catch {
+            rejected.push({ name: m.name, reason: "history fetch error" });
+          }
+        })
+      );
+    }
+
+    // Step 3: Batch-fetch mint decimals once, then check Jupiter $200->USDC quote (impact <= 1%)
+    const uniqueMints = Array.from(
+      new Set(passedTvlAndObs.flatMap((m) => m.reservesToCheck.map((r) => r.mint)))
+    );
+    const mintDecimals = new Map<string, number>();
+    if (uniqueMints.length > 0) {
+      try {
+        const infos = await this.rpcManager.withReadConnection("qualifyMints", (conn) =>
+          conn.getMultipleAccountsInfo(
+            uniqueMints.map((k) => new PublicKey(k)),
+            "confirmed"
+          )
+        );
+        infos.forEach((info, idx) => {
+          if (info?.data) {
+            try {
+              const decoded = MintLayout.decode(info.data);
+              mintDecimals.set(uniqueMints[idx], decoded.decimals);
+            } catch {
+              // Ignore non-SPL mint
+            }
+          }
+        });
+      } catch {
+        // Fallback to getAllowedToken decimals if available
       }
     }
 
-    rows.sort((a, b) => b.borrowTvlUsd - a.borrowTvlUsd);
-    console.log(`[Boot:KaminoMarkets] ${rows.length} market(s) via Kamino v2 API:`);
-    for (const r of rows) {
-      const tag = r.scanned ? "[SCANNED]" : "         ";
-      console.log(
-        `${tag} ${r.name} | ${r.address} | reserves=${r.reserves} | borrowTVL=$${Math.round(r.borrowTvlUsd).toLocaleString("en-US")}`
+    const jupHeaders: Record<string, string> = {};
+    if (this.config.jupiterApiKey) {
+      jupHeaders["x-api-key"] = this.config.jupiterApiKey;
+    }
+
+    const qualified: Array<{
+      name: string;
+      address: string;
+      borrowTvlUsd: number;
+      obligations: number;
+      reserveCount: number;
+    }> = [];
+
+    for (const m of passedTvlAndObs) {
+      let failReason: string | null = null;
+      for (const r of m.reservesToCheck) {
+        const dec = getAllowedToken(r.mint)?.decimals ?? mintDecimals.get(r.mint);
+        if (dec === undefined || r.priceUsd <= 0) {
+          failReason = `no price/decimals (${r.symbol})`;
+          break;
+        }
+        const rawAmt = Math.max(1, Math.floor((200 / r.priceUsd) * 10 ** dec));
+        try {
+          const url = `${this.config.jupiterSwapApiUrl}/quote?inputMint=${r.mint}&outputMint=${USDC_MINT.toBase58()}&amount=${rawAmt}&slippageBps=100`;
+          const qr = await fetch(url, { headers: jupHeaders });
+          if (!qr.ok) {
+            failReason = `no Jup route (${r.symbol})`;
+            break;
+          }
+          const q = (await qr.json()) as { outAmount?: string; priceImpactPct?: string };
+          const outAmt = Number(q.outAmount ?? 0);
+          const impactPct = Math.abs(Number(q.priceImpactPct ?? "0")) * 100;
+          if (outAmt <= 0) {
+            failReason = `zero Jup output (${r.symbol})`;
+            break;
+          }
+          if (impactPct > 1.0) {
+            failReason = `Jup impact ${impactPct.toFixed(2)}% > 1% (${r.symbol})`;
+            break;
+          }
+        } catch {
+          failReason = `Jup quote err (${r.symbol})`;
+          break;
+        }
+      }
+
+      if (failReason) {
+        rejected.push({ name: m.name, reason: failReason });
+      } else {
+        qualified.push({
+          name: m.name,
+          address: m.address,
+          borrowTvlUsd: m.borrowTvlUsd,
+          obligations: m.obligations,
+          reserveCount: m.reserveCount,
+        });
+      }
+    }
+
+    qualified.sort((a, b) => b.borrowTvlUsd - a.borrowTvlUsd);
+    const enabled = qualified.slice(0, this.config.maxExtraMarkets);
+    for (const extra of qualified.slice(this.config.maxExtraMarkets)) {
+      rejected.push({
+        name: extra.name,
+        reason: `ranked outside top ${this.config.maxExtraMarkets}`,
+      });
+    }
+
+    const baseNow = Date.now();
+    enabled.forEach((m, idx) => {
+      this.extraKaminoMarketAddresses.push(m.address);
+      this.extraKaminoMarketNames.set(m.address, m.name);
+      this.extraKaminoStaggerMs.set(m.address, baseNow + (idx + 1) * 10 * 60_000);
+    });
+
+    // Log single table (max 30 lines)
+    const lines: string[] = [
+      `[Boot:KaminoExtraMarkets] Enabled ${enabled.length}/${qualified.length} qualifying (rejected ${rejected.length}):`,
+    ];
+    for (const e of enabled) {
+      lines.push(
+        `  [ENABLED]  ${e.name} | ${e.address} | borrowTVL=$${Math.round(e.borrowTvlUsd).toLocaleString("en-US")} | ob=${e.obligations} | res=${e.reserveCount}`
       );
     }
+    const maxRejectedLines = Math.max(0, 29 - lines.length);
+    for (const r of rejected.slice(0, maxRejectedLines)) {
+      lines.push(`  [REJECTED] ${r.name} | ${r.reason}`);
+    }
+    if (rejected.length > maxRejectedLines) {
+      lines.push(`  ... +${rejected.length - maxRejectedLines} more rejected markets`);
+    }
+    console.log(lines.join("\n"));
   }
 
   public stopHotWatcher(): void {
@@ -258,6 +477,10 @@ export class PositionScanner {
     if (this.accrualTimer) {
       clearInterval(this.accrualTimer);
       this.accrualTimer = null;
+    }
+    if (this.rpcMarketMetricsTimer) {
+      clearInterval(this.rpcMarketMetricsTimer);
+      this.rpcMarketMetricsTimer = null;
     }
     this.accrualWatchlist.clear();
     if (this.hotWsPingTimer) {
@@ -1345,11 +1568,22 @@ export class PositionScanner {
         console.warn(`[Scanner:Kamino] Market not found: ${marketAddr}`);
         return null;
       }
+      const isExtra = this.extraKaminoMarketNames.has(marketAddr);
+      const defaultName =
+        marketAddr === KAMINO_DEFAULT_MAIN_MARKET
+          ? "Kamino Main"
+          : marketAddr === KAMINO_JLP_MARKET
+            ? "Kamino JLP"
+            : `Kamino (${marketAddr.slice(0, 6)})`;
       const created: KaminoMarketState = {
         marketAddress: marketAddr,
+        marketName: this.extraKaminoMarketNames.get(marketAddr) ?? defaultName,
+        isExtraMarket: isExtra,
         market,
         lastReloadMs: now,
         lastDiscoveryMs: 0,
+        nextDiscoveryAtMs: this.extraKaminoStaggerMs.get(marketAddr) ?? 0,
+        totalIndexedAccounts: 0,
         isDiscovering: false,
         watchlistPubkeys: new Set<Address>(),
       };
@@ -1390,7 +1624,11 @@ export class PositionScanner {
     let latestInstant: LedgerInstant | null = null;
     const loadedStates: KaminoMarketState[] = [];
 
-    for (const marketAddr of this.config.kaminoMarketAddresses) {
+    const allMarketAddresses = [
+      ...this.config.kaminoMarketAddresses,
+      ...this.extraKaminoMarketAddresses,
+    ];
+    for (const marketAddr of allMarketAddresses) {
       const state = await this.ensureKaminoMarket(marketAddr);
       if (!state) continue;
       loadedStates.push(state);
@@ -1418,7 +1656,12 @@ export class PositionScanner {
     // so multi-market indexing never triggers 429 bursts.
     if (!this.kaminoDiscoveryInFlight) {
       const pendingMarkets = loadedStates
-        .filter((s) => !s.isDiscovering && now - s.lastDiscoveryMs > KAMINO_DISCOVERY_INTERVAL_MS)
+        .filter(
+          (s) =>
+            !s.isDiscovering &&
+            now >= s.nextDiscoveryAtMs &&
+            now - s.lastDiscoveryMs > KAMINO_DISCOVERY_INTERVAL_MS
+        )
         .sort((a, b) => {
           // Prefer isolated markets before Main Market when both have never been discovered
           if (a.lastDiscoveryMs === 0 && b.lastDiscoveryMs === 0) {
@@ -1633,6 +1876,11 @@ export class PositionScanner {
     }
 
     const batches = chunks(allPubkeys, 100);
+    if (!isIncremental) {
+      state.totalIndexedAccounts = allPubkeys.length;
+    } else if (state.totalIndexedAccounts === 0) {
+      state.totalIndexedAccounts = allPubkeys.length;
+    }
     const privatePoolCount = Math.max(1, this.rpcManager.getPrivateReadPoolSize());
     const batchDelayMs =
       privatePoolCount === 1 ? 950 : Math.max(120, Math.floor(600 / privatePoolCount));
@@ -1665,8 +1913,8 @@ export class PositionScanner {
         const hf = unhealthyLtv / ltv;
         if (hf >= HOT_WATCHLIST_HF_THRESHOLD) continue;
 
-        // Only track obligations that have at least one allowlisted collateral + debt pair
-        if (this.findBestAllowedKaminoPair(market, ob)) {
+        // Only track obligations that have at least one eligible collateral + debt pair
+        if (this.findBestAllowedKaminoPair(market, ob, this.config.dryRun && state.isExtraMarket)) {
           state.watchlistPubkeys.add(ob.obligationAddress);
         }
       }
@@ -1737,7 +1985,8 @@ export class PositionScanner {
 
   private findBestAllowedKaminoPair(
     market: KaminoMarket,
-    obligation: KaminoObligation
+    obligation: KaminoObligation,
+    allowUnlisted = false
   ): {
     borrowReserve: KaminoReserve;
     depositReserve: KaminoReserve;
@@ -1753,7 +2002,7 @@ export class PositionScanner {
     let bestBorrow: { reserve: KaminoReserve; amount: Decimal; usd: number } | null = null;
     for (const b of borrows) {
       const mintStr = b.mintAddress.toString();
-      if (!isAllowedTokenMint(mintStr)) continue;
+      if (!allowUnlisted && !isAllowedTokenMint(mintStr)) continue;
       const reserve = market.getReserveByAddress(b.reserveAddress);
       if (!reserve || !reserve.hasValidOraclePrice()) continue;
       const usd = b.marketValueRefreshed.toNumber();
@@ -1771,7 +2020,7 @@ export class PositionScanner {
     let bestDeposit: { reserve: KaminoReserve; usd: number } | null = null;
     for (const d of deposits) {
       const mintStr = d.mintAddress.toString();
-      if (!isAllowedTokenMint(mintStr)) continue;
+      if (!allowUnlisted && !isAllowedTokenMint(mintStr)) continue;
       const reserve = market.getReserveByAddress(d.reserveAddress);
       if (!reserve || !reserve.hasValidOraclePrice()) continue;
       const usd = d.marketValueRefreshed.toNumber();
@@ -1814,13 +2063,20 @@ export class PositionScanner {
       return null;
     }
 
-    const pair = this.findBestAllowedKaminoPair(state.market, obligation);
+    const allowUnlisted = this.config.dryRun && state.isExtraMarket;
+    const pair = this.findBestAllowedKaminoPair(state.market, obligation, allowUnlisted);
     if (!pair) return null;
 
     const debtMintStr = pair.borrowReserve.getLiquidityMint().toString();
     const colMintStr = pair.depositReserve.getLiquidityMint().toString();
-    const debtToken = getAllowedToken(debtMintStr)!;
-    const colToken = getAllowedToken(colMintStr)!;
+    const debtToken = getAllowedToken(debtMintStr) ?? {
+      symbol: pair.borrowReserve.symbol || debtMintStr.slice(0, 6),
+      decimals: Number(pair.borrowReserve.state.liquidity.mintDecimals),
+    };
+    const colToken = getAllowedToken(colMintStr) ?? {
+      symbol: pair.depositReserve.symbol || colMintStr.slice(0, 6),
+      decimals: Number(pair.depositReserve.state.liquidity.mintDecimals),
+    };
     const bonusFraction = pair.depositReserve.stats.minLiquidationBonus; // e.g., 0.05 = 5%
     const bonusPct = bonusFraction * 100;
 
@@ -1892,6 +2148,7 @@ export class PositionScanner {
       currentBlockTime: instant.blockTime,
       kaminoLtv: ltv,
       kaminoUnhealthyLtv: unhealthyLtv,
-    };
+      ...(state.isExtraMarket ? { kaminoMarketName: state.marketName } : {}),
+    } as KaminoCandidate;
   }
 }

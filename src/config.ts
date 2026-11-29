@@ -118,7 +118,6 @@ export const KAMINO_ALTCOINS_MARKET = "ByYiZxp8QrdN9qbdtaAiePN8AAr3qvTPppNJDpf5D
 export const KAMINO_DEFAULT_MARKETS = [
   KAMINO_DEFAULT_MAIN_MARKET,
   KAMINO_JLP_MARKET,
-  KAMINO_ALTCOINS_MARKET,
 ] as const;
 
 export const JITO_TIP_ACCOUNTS = [
@@ -174,6 +173,7 @@ export interface BotConfig {
   jupiterApiKey: string;
   jupiterLendMarket: JupiterLendMarket;
   kaminoMarketAddresses: string[];
+  maxExtraMarkets: number;
   telegramBotToken: string;
   telegramChatId: string;
   enableJupiterLend: boolean;
@@ -429,6 +429,10 @@ export function loadConfig(): BotConfig {
     new PublicKey(addr); // Validates base58 pubkey
   }
 
+  const maxExtraMarkets = Math.round(
+    parseNonNegativeNumber("MAX_EXTRA_MARKETS", process.env.MAX_EXTRA_MARKETS, 3)
+  );
+
   const telegramBotToken = process.env.TELEGRAM_BOT_TOKEN?.trim() ?? "";
   const telegramChatId = process.env.TELEGRAM_CHAT_ID?.trim() ?? "";
 
@@ -465,6 +469,7 @@ export function loadConfig(): BotConfig {
     jupiterApiKey,
     jupiterLendMarket,
     kaminoMarketAddresses,
+    maxExtraMarkets,
     telegramBotToken,
     telegramChatId,
     enableJupiterLend,
