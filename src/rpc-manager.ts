@@ -165,6 +165,10 @@ export class RpcManager {
   private readonly altCache = new Map<string, { value: AddressLookupTableAccount; expiresAt: number }>();
   private readonly providerHealth = new Map<string, RpcEndpointHealth>();
   private healthListener: ((event: RpcHealthAlertEvent) => void) | null = null;
+  private readonly rpcCallCounts = new Map<string, number>();
+  private readonly rpc429Counts = new Map<string, number>();
+  private rpcMetricsWindowStartMs = Date.now();
+  private rpcMetricsTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(config: Pick<BotConfig, "readRpcEndpoints" | "heliusRpcUrl">) {
     this.heliusUrl = config.heliusRpcUrl;
@@ -292,6 +296,59 @@ export class RpcManager {
 
   public setHealthListener(listener: ((event: RpcHealthAlertEvent) => void) | null): void {
     this.healthListener = listener;
+    if (!this.rpcMetricsTimer) {
+      this.rpcMetricsTimer = setInterval(() => this.flushRpcMetrics(), 300_000);
+      this.rpcMetricsTimer.unref?.();
+    }
+  }
+
+  private recordRpcCallMetric(endpointLabel: string, method: string): void {
+    const key = `${method}@${endpointLabel}`;
+    this.rpcCallCounts.set(key, (this.rpcCallCounts.get(key) ?? 0) + 1);
+  }
+
+  private recordRpc429Metric(endpointLabel: string, method: string): void {
+    const key = `${method}@${endpointLabel}`;
+    this.rpc429Counts.set(key, (this.rpc429Counts.get(key) ?? 0) + 1);
+  }
+
+  private flushRpcMetrics(): void {
+    const elapsedMin = Math.max(0.1, (Date.now() - this.rpcMetricsWindowStartMs) / 60_000);
+    let totalCalls = 0;
+    const byEndpoint = new Map<string, number>();
+    const byMethod = new Map<string, number>();
+    for (const [k, count] of this.rpcCallCounts.entries()) {
+      totalCalls += count;
+      const [method, ep] = k.split("@");
+      byEndpoint.set(ep, (byEndpoint.get(ep) ?? 0) + count);
+      byMethod.set(method, (byMethod.get(method) ?? 0) + count);
+    }
+
+    const epSummary = Array.from(byEndpoint.entries())
+      .map(([ep, c]) => `${ep}=${(c / elapsedMin).toFixed(1)}/m(${c})`)
+      .join(", ");
+    const topMethods = Array.from(byMethod.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([m, c]) => `${m}=${c}`)
+      .join(", ");
+    const err429Summary =
+      this.rpc429Counts.size > 0
+        ? " | 429s={" +
+          Array.from(this.rpc429Counts.entries())
+            .sort((a, b) => b[1] - a[1])
+            .map(([k, c]) => `${k}:${c}`)
+            .join(", ") +
+          "}"
+        : " | 429s=0";
+
+    console.log(
+      `[RPC:Metrics] ${elapsedMin.toFixed(1)}m total=${totalCalls} (${(totalCalls / elapsedMin).toFixed(1)}/min) | endpoints={${epSummary}} | top={${topMethods}}${err429Summary}`
+    );
+
+    this.rpcCallCounts.clear();
+    this.rpc429Counts.clear();
+    this.rpcMetricsWindowStartMs = Date.now();
   }
 
   public getHealthSnapshot(): {
@@ -500,12 +557,16 @@ export class RpcManager {
       }
 
       try {
+        this.recordRpcCallMetric(slot.label, label);
         const result = await fn(slot);
         this.markSuccess(slot);
         return result;
       } catch (err) {
         lastError = err;
         const rateLimited = isRateLimitError(err);
+        if (rateLimited) {
+          this.recordRpc429Metric(slot.label, label);
+        }
         const transient = isTransientNetworkError(err);
         const httpStatus = extractHttpStatus(err);
         const authErr = isAuthError(err, httpStatus);
@@ -627,6 +688,7 @@ export class RpcManager {
   ): Promise<{ value: SimulatedTransactionResponse; slot: number }> {
     await this.heliusGate.acquire();
     try {
+      this.recordRpcCallMetric("helius-exec", "simulateTransaction");
       const response = await this.heliusConnection.simulateTransaction(tx, {
         sigVerify: false,
         replaceRecentBlockhash: true,
@@ -635,6 +697,9 @@ export class RpcManager {
       this.recordProviderSuccess(this.heliusUrl);
       return { value: response.value, slot: response.context.slot };
     } catch (err) {
+      if (isRateLimitError(err)) {
+        this.recordRpc429Metric("helius-exec", "simulateTransaction");
+      }
       this.recordProviderFailure(this.heliusUrl, err);
       throw err;
     }
@@ -742,6 +807,7 @@ export class RpcManager {
         params: [params.programId, configObj],
       };
 
+      this.recordRpcCallMetric("helius-v2", "getProgramAccountsV2");
       const res = await fetch(this.heliusUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -749,6 +815,9 @@ export class RpcManager {
       });
 
       if (!res.ok) {
+        if (res.status === 429) {
+          this.recordRpc429Metric("helius-v2", "getProgramAccountsV2");
+        }
         const errText = await res.text().catch(() => res.statusText);
         const err = new Error(`getProgramAccountsV2 HTTP ${res.status}: ${errText}`);
         this.recordProviderFailure(this.heliusUrl, err);

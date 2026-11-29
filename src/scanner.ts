@@ -48,11 +48,11 @@ import {
 
 const JUPITER_Q48 = new Decimal(2).pow(48);
 const JUPITER_ORACLE_SCALE = new Decimal(1e15);
-const KAMINO_DISCOVERY_INTERVAL_MS = 300_000; // Re-index all market obligations every 5 min
+const KAMINO_DISCOVERY_INTERVAL_MS = 3_600_000; // Re-index all market obligations at most once per hour
 const KAMINO_MARKET_REFRESH_INTERVAL_MS = 45_000; // Refresh Kamino reserve prices/rates every 45s
 const JUPITER_ORACLE_CACHE_MS = 30_000; // Refresh healthy vault oracles every 30s (3s if HF < 1.05)
 const JUPITER_PRICE_CACHE_TTL_MS = 60_000;
-const HOT_WATCHLIST_HF_THRESHOLD = 1.15;
+const HOT_WATCHLIST_HF_THRESHOLD = 1 / 0.95; // Within 5% of liquidation threshold
 const HOT_EVAL_DEBOUNCE_MS = 300;
 const ACCRUAL_WATCH_MIN_HF = 1.0;
 const ACCRUAL_WATCH_MAX_HF = 1.0015;
@@ -129,6 +129,10 @@ export class PositionScanner {
   private hotWsConnected = false;
   private hotWsDisconnectedSinceMs = 0;
   private hotWsReqId = 1;
+  private hotWsPingTimer: ReturnType<typeof setInterval> | null = null;
+  private hotWsReconnectAttempts = 0;
+  private hotWsOutageAlerted = false;
+  private jupStartupPrinted = false;
   private pendingSubRequests = new Map<number, string>(); // rpcReqId -> oraclePubkey
   private subscribedOracles = new Map<string, number>(); // oraclePubkey -> subscriptionId
   private subIdToOracle = new Map<number, string>(); // subscriptionId -> oraclePubkey
@@ -186,6 +190,10 @@ export class PositionScanner {
       this.accrualTimer = null;
     }
     this.accrualWatchlist.clear();
+    if (this.hotWsPingTimer) {
+      clearInterval(this.hotWsPingTimer);
+      this.hotWsPingTimer = null;
+    }
     if (this.hotWs) {
       try {
         this.hotWs.close();
@@ -205,7 +213,21 @@ export class PositionScanner {
       ws.addEventListener("open", () => {
         this.hotWsConnected = true;
         this.hotWsDisconnectedSinceMs = 0;
+        this.hotWsReconnectAttempts = 0;
+        this.hotWsOutageAlerted = false;
         console.log("[HotWS] Connected to Helius WebSocket for PRE_STAGED oracle triggers.");
+        if (this.hotWsPingTimer) clearInterval(this.hotWsPingTimer);
+        this.hotWsPingTimer = setInterval(() => {
+          if (this.hotWs && this.hotWsConnected) {
+            try {
+              this.hotWs.send(
+                JSON.stringify({ jsonrpc: "2.0", id: this.hotWsReqId++, method: "getHealth" })
+              );
+            } catch {
+              // Ignore ping send errors; close handler will reconnect
+            }
+          }
+        }, 50_000);
         // Re-subscribe any currently tracked PRE_STAGED oracles after reconnect
         const desiredOracles = Array.from(this.preStagedByOracle.keys());
         for (const oraclePk of desiredOracles) {
@@ -219,15 +241,24 @@ export class PositionScanner {
 
       ws.addEventListener("close", () => {
         this.hotWsConnected = false;
+        if (this.hotWsPingTimer) {
+          clearInterval(this.hotWsPingTimer);
+          this.hotWsPingTimer = null;
+        }
         if (this.hotWsDisconnectedSinceMs === 0) {
           this.hotWsDisconnectedSinceMs = Date.now();
+        }
+        if (!this.hotWsOutageAlerted && !this.hotWsStopped) {
+          this.hotWsOutageAlerted = true;
+          console.warn("[HotWS] Disconnected from Helius WebSocket; reconnecting with backoff.");
         }
         this.hotWs = null;
         this.subscribedOracles.clear();
         this.subIdToOracle.clear();
         this.pendingSubRequests.clear();
         if (!this.hotWsStopped) {
-          setTimeout(() => this.connectHotWs(), 4000);
+          const delayMs = Math.min(30_000, 1000 * Math.pow(2, this.hotWsReconnectAttempts++));
+          setTimeout(() => this.connectHotWs(), delayMs);
         }
       });
 
@@ -236,7 +267,8 @@ export class PositionScanner {
       });
     } catch {
       if (!this.hotWsStopped) {
-        setTimeout(() => this.connectHotWs(), 4000);
+        const delayMs = Math.min(30_000, 1000 * Math.pow(2, this.hotWsReconnectAttempts++));
+        setTimeout(() => this.connectHotWs(), delayMs);
       }
     }
   }
@@ -439,6 +471,18 @@ export class PositionScanner {
       this.hotEvalDebounce.set(staged.targetId, now);
 
       try {
+        if (staged.protocol === "Kamino" && decodedPythPrice !== null) {
+          const projectedLtv = this.computeInMemoryKaminoLtvOnOracleTick(
+            staged,
+            oraclePk,
+            decodedPythPrice
+          );
+          const unhealthyLtv = staged.kaminoUnhealthyLtv ?? 0;
+          if (projectedLtv !== null && unhealthyLtv > 0 && projectedLtv < unhealthyLtv * 0.995) {
+            continue;
+          }
+        }
+
         const ready = await this.reevaluatePreStagedCandidate(staged);
         if (ready) {
           console.log(
@@ -455,6 +499,60 @@ export class PositionScanner {
         );
       }
     }
+  }
+
+  private computeInMemoryKaminoLtvOnOracleTick(
+    staged: KaminoCandidate,
+    oraclePk: string,
+    newPriceUsd: number
+  ): number | null {
+    const depVal = staged.obligation.getDepositedValue().toNumber();
+    const borVal = staged.obligation.getBorrowedMarketValue().toNumber();
+    if (depVal <= 0 || borVal <= 0 || newPriceUsd <= 0) return null;
+
+    let nextDepVal = depVal;
+    let nextBorVal = borVal;
+
+    const withdrawReserve = staged.kaminoMarket.getReserveByAddress(staged.withdrawReserveAddress);
+    const repayReserve = staged.kaminoMarket.getReserveByAddress(staged.repayReserveAddress);
+
+    if (withdrawReserve) {
+      const ti = withdrawReserve.state.config.tokenInfo;
+      const isColOracle =
+        ti.pythConfiguration.price.toString() === oraclePk ||
+        ti.switchboardConfiguration.priceAggregator.toString() === oraclePk ||
+        ti.scopeConfiguration.priceFeed.toString() === oraclePk;
+      if (isColOracle) {
+        const oldPrice = withdrawReserve.getOracleMarketPrice().toNumber();
+        const colDep = staged.obligation
+          .getDeposits()
+          .find((d) => d.reserveAddress.toString() === staged.withdrawReserveAddress.toString());
+        const colUsd = colDep?.marketValueRefreshed.toNumber() ?? 0;
+        if (oldPrice > 0 && colUsd > 0) {
+          nextDepVal = Math.max(0.01, depVal - colUsd + colUsd * (newPriceUsd / oldPrice));
+        }
+      }
+    }
+
+    if (repayReserve) {
+      const ti = repayReserve.state.config.tokenInfo;
+      const isDebtOracle =
+        ti.pythConfiguration.price.toString() === oraclePk ||
+        ti.switchboardConfiguration.priceAggregator.toString() === oraclePk ||
+        ti.scopeConfiguration.priceFeed.toString() === oraclePk;
+      if (isDebtOracle) {
+        const oldPrice = repayReserve.getOracleMarketPrice().toNumber();
+        const debtBor = staged.obligation
+          .getBorrows()
+          .find((b) => b.reserveAddress.toString() === staged.repayReserveAddress.toString());
+        const debtUsd = debtBor?.marketValueRefreshed.toNumber() ?? 0;
+        if (oldPrice > 0 && debtUsd > 0) {
+          nextBorVal = Math.max(0, borVal - debtUsd + debtUsd * (newPriceUsd / oldPrice));
+        }
+      }
+    }
+
+    return nextBorVal / nextDepVal;
   }
 
   private async reevaluatePreStagedCandidate(
@@ -860,6 +958,24 @@ export class PositionScanner {
 
     this.jupVaultMetaCache = nextCache;
     this.jupVaultMetaLoadedAt = now;
+
+    if (!this.jupStartupPrinted && nextCache.size > 0) {
+      this.jupStartupPrinted = true;
+      const estTipUsd = 0.001;
+      for (const m of nextCache.values()) {
+        const supplySym = getAllowedToken(m.supplyToken.toBase58())?.symbol ?? m.supplyToken.toBase58().slice(0, 4);
+        const borrowSym = getAllowedToken(m.borrowToken.toBase58())?.symbol ?? m.borrowToken.toBase58().slice(0, 4);
+        const penaltyFrac = m.liquidationPenalty / 1000;
+        const swapCostFrac = m.supplyToken.equals(m.borrowToken) ? 0 : 0.0005;
+        const netMarginFrac = penaltyFrac - swapCostFrac;
+        const minRepayUsd =
+          netMarginFrac > 0 ? (this.config.minProfitUsd + estTipUsd) / netMarginFrac : Infinity;
+        const minDebtUsd = minRepayUsd / 0.2;
+        console.log(
+          `[Boot:JupVault] vault=${m.vaultId} (${supplySym}/${borrowSym}) penalty=${(penaltyFrac * 100).toFixed(2)}% | minDebtUsd=$${minDebtUsd.toFixed(2)} (minRepay=$${minRepayUsd.toFixed(2)}) for net>=$${this.config.minProfitUsd.toFixed(2)}`
+        );
+      }
+    }
   }
 
   private async scanJupiterLend(): Promise<{
@@ -1281,7 +1397,7 @@ export class PositionScanner {
 
           const candidate = this.evaluateKaminoObligation(state, obligation, latestInstant);
           if (!candidate) {
-            if (totalDebtUsd < this.config.minDebtUsd * 0.5 || hf > 1.3) {
+            if (totalDebtUsd < this.config.minDebtUsd * 0.5 || ltv < unhealthyLtv * 0.93) {
               state.watchlistPubkeys.delete(obligation.obligationAddress);
             }
             continue;
