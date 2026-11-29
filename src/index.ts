@@ -44,7 +44,7 @@ async function main(): Promise<void> {
   console.log(`  Debt Target:    $${config.minDebtUsd} - $${config.maxDebtUsd}`);
   console.log(`  Min Profit:     $${config.minProfitUsd.toFixed(2)} USD`);
   console.log(`  Max Slippage:   ${(config.maxSlippageBps / 100).toFixed(2)}%`);
-  console.log(`  Kill-Switch:    -${config.killSwitchMaxLossSol.toFixed(4)} SOL`);
+  console.log(`  Kill-Switch:    -$${config.maxEquityLossUsd.toFixed(2)} USD total equity`);
   console.log(`  Kamino Markets: ${config.kaminoMarketAddresses.length} market(s)`);
   console.log(
     `  Token Allowlist: ${Object.values(ALLOWED_TOKENS)
@@ -59,7 +59,7 @@ async function main(): Promise<void> {
     readPoolSize: rpcManager.getReadPoolSize(),
     minProfitUsd: config.minProfitUsd,
     maxSlippageBps: config.maxSlippageBps,
-    killSwitchSol: config.killSwitchMaxLossSol,
+    maxEquityLossUsd: config.maxEquityLossUsd,
   });
 
   const startedAtMs = Date.now();

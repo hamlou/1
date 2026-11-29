@@ -29,7 +29,15 @@ import {
 } from "@solana/web3.js";
 import BN from "bn.js";
 import bs58 from "bs58";
-import { BotConfig, JITO_TIP_ACCOUNTS, USDC_MINT, WSOL_MINT } from "./config.js";
+import {
+  BotConfig,
+  JITO_TIP_ACCOUNTS,
+  KAMINO_ALTCOINS_MARKET,
+  KAMINO_DEFAULT_MAIN_MARKET,
+  KAMINO_JLP_MARKET,
+  USDC_MINT,
+  WSOL_MINT,
+} from "./config.js";
 import { TelegramNotifier } from "./notifier.js";
 import { RpcManager } from "./rpc-manager.js";
 import { CompetitorTipTracker } from "./tip-tracker.js";
@@ -103,9 +111,17 @@ function kitInstructionToWeb3(ix: KitInstruction): TransactionInstruction {
   });
 }
 
+export interface MarketBreakdownStats {
+  totalLiquidatableSeen: number;
+  truePaperWins: number;
+  missedRaces: number;
+  honestPaperProfitUsd: number;
+}
+
 export interface PaperModeStats {
   virtualStartingBalanceUsd: number;
   totalSimulatedOpportunities: number;
+  totalLiquidatableSeen: number;
   passingSimulations: number;
   rawPassingSims: number;
   truePaperWins: number;
@@ -117,12 +133,21 @@ export interface PaperModeStats {
   grossSimulatedProfitUsd: number;
   virtualJitoTipsPaidUsd: number;
   netPaperProfitUsd: number;
+  byMarket: Record<string, MarketBreakdownStats>;
   lastUpdatedAt: string;
 }
+
+const DEFAULT_MARKET_STATS = (): MarketBreakdownStats => ({
+  totalLiquidatableSeen: 0,
+  truePaperWins: 0,
+  missedRaces: 0,
+  honestPaperProfitUsd: 0,
+});
 
 const DEFAULT_PAPER_STATS = (): PaperModeStats => ({
   virtualStartingBalanceUsd: 1.0,
   totalSimulatedOpportunities: 0,
+  totalLiquidatableSeen: 0,
   passingSimulations: 0,
   rawPassingSims: 0,
   truePaperWins: 0,
@@ -134,6 +159,12 @@ const DEFAULT_PAPER_STATS = (): PaperModeStats => ({
   grossSimulatedProfitUsd: 0,
   virtualJitoTipsPaidUsd: 0,
   netPaperProfitUsd: 0,
+  byMarket: {
+    "Jupiter Lend": DEFAULT_MARKET_STATS(),
+    "Kamino Main": DEFAULT_MARKET_STATS(),
+    "Kamino JLP": DEFAULT_MARKET_STATS(),
+    "Kamino Altcoins": DEFAULT_MARKET_STATS(),
+  },
   lastUpdatedAt: new Date().toISOString(),
 });
 
@@ -172,6 +203,9 @@ export class LiquidationExecutor {
   private totalUsdcSwept = 0;
   private latestSolBalance: number;
   private latestUsdcBalance = 0;
+  private startingUsdcBalance = 0;
+  private startingEquityUsd = 0;
+  private latestEquityUsd = 0;
   private lastWalletBalanceRefreshAt = 0;
   private readonly paperStatsPath = path.resolve("data", "paper-stats.json");
   private paperStats: PaperModeStats;
@@ -186,10 +220,10 @@ export class LiquidationExecutor {
     | null = null;
   private onKillSwitchNearCb:
     | ((info: {
-        startingSol: number;
-        currentSol: number;
-        lossSol: number;
-        thresholdSol: number;
+        startingEquityUsd: number;
+        currentEquityUsd: number;
+        lossUsd: number;
+        thresholdUsd: number;
       }) => void)
     | null = null;
 
@@ -221,14 +255,34 @@ export class LiquidationExecutor {
       }
       const raw = fs.readFileSync(this.paperStatsPath, "utf-8");
       const parsed = JSON.parse(raw) as Partial<PaperModeStats>;
+      const defaults = DEFAULT_PAPER_STATS();
       const rawPassingSims =
         typeof parsed.rawPassingSims === "number"
           ? parsed.rawPassingSims
           : (parsed.passingSimulations ?? 0);
+      const totalLiquidatableSeen =
+        typeof parsed.totalLiquidatableSeen === "number"
+          ? parsed.totalLiquidatableSeen
+          : Math.max(rawPassingSims, parsed.totalSimulatedOpportunities ?? 0);
+      const mergedByMarket: Record<string, MarketBreakdownStats> = {
+        ...defaults.byMarket,
+      };
+      if (parsed.byMarket && typeof parsed.byMarket === "object") {
+        for (const [k, v] of Object.entries(parsed.byMarket)) {
+          if (v && typeof v === "object") {
+            mergedByMarket[k] = {
+              ...DEFAULT_MARKET_STATS(),
+              ...v,
+            };
+          }
+        }
+      }
       return {
-        ...DEFAULT_PAPER_STATS(),
+        ...defaults,
         ...parsed,
         rawPassingSims,
+        totalLiquidatableSeen,
+        byMarket: mergedByMarket,
         virtualStartingBalanceUsd:
           typeof parsed.virtualStartingBalanceUsd === "number" && parsed.virtualStartingBalanceUsd > 0
             ? parsed.virtualStartingBalanceUsd
@@ -260,10 +314,10 @@ export class LiquidationExecutor {
       detail: string;
     }) => void;
     onKillSwitchNear?: (info: {
-      startingSol: number;
-      currentSol: number;
-      lossSol: number;
-      thresholdSol: number;
+      startingEquityUsd: number;
+      currentEquityUsd: number;
+      lossUsd: number;
+      thresholdUsd: number;
     }) => void;
   }): void {
     this.onHealthEventCb = callbacks.onHealthEvent ?? null;
@@ -273,6 +327,27 @@ export class LiquidationExecutor {
   public async start(): Promise<void> {
     this.tipStreamStopped = false;
     this.tipStreamDisconnectedSinceMs = Date.now();
+    await this.refreshSolUsdPrice();
+    await this.refreshWalletBalances(true);
+    this.startingUsdcBalance = this.latestUsdcBalance;
+    this.startingEquityUsd = this.startingSolBalance * this.solPriceUsd + this.startingUsdcBalance;
+    this.latestEquityUsd = this.startingEquityUsd;
+
+    if (!this.config.dryRun) {
+      const usdcAta = getAssociatedTokenAddressSync(USDC_MINT, this.config.wallet.publicKey);
+      const usdcAtaInfo = await this.rpcManager.withReadConnection("startupUsdcAtaCheck", (conn) =>
+        conn.getAccountInfo(usdcAta, "confirmed")
+      );
+      if (!usdcAtaInfo) {
+        throw new Error(
+          `LIVE_MODE_PREFLIGHT: Burner wallet USDC ATA (${usdcAta.toBase58()}) does not exist yet. Create it before starting live mode so ~0.00204 SOL ATA rent mid-trade does not trip the $${this.config.maxEquityLossUsd.toFixed(2)} equity kill-switch.`
+        );
+      }
+      console.log(
+        `[Boot] Live USDC ATA verified (${usdcAta.toBase58()}) | Starting Equity: $${this.startingEquityUsd.toFixed(4)} (${this.startingSolBalance.toFixed(6)} SOL + ${this.startingUsdcBalance.toFixed(4)} USDC)`
+      );
+    }
+
     await this.seedJitoTipFloor();
     this.connectJitoTipStream();
   }
@@ -423,37 +498,58 @@ export class LiquidationExecutor {
   }
 
   /**
-   * Automated Wallet Kill-Switch:
-   * Halts immediately if SOL balance drops by more than KILL_SWITCH_MAX_LOSS_SOL (0.01 SOL default).
+   * Automated Total Equity Kill-Switch (SOL_USD + USDC_BALANCE):
+   * Halts immediately if net wallet equity drops by >= MAX_EQUITY_LOSS_USD (default $0.15).
    */
   public async enforceKillSwitch(contextLabel: string): Promise<number> {
-    if (this.config.isEphemeralDryRunWallet) {
+    if (this.config.isEphemeralDryRunWallet || this.config.dryRun) {
       return this.startingSolBalance;
     }
 
-    const currentSol = await this.rpcManager.getWalletSolBalance(this.config.wallet.publicKey);
-    this.latestSolBalance = currentSol;
-    const lossSol = this.startingSolBalance - currentSol;
+    const [currentSol, usdcBal] = await Promise.all([
+      this.rpcManager.getWalletSolBalance(this.config.wallet.publicKey),
+      this.rpcManager
+        .withReadConnection("killSwitchUsdc", (conn) =>
+          conn
+            .getTokenAccountBalance(
+              getAssociatedTokenAddressSync(USDC_MINT, this.config.wallet.publicKey),
+              "confirmed"
+            )
+            .catch(() => null)
+        )
+        .then((res) => res?.value?.uiAmount ?? 0),
+    ]);
 
-    if (lossSol > this.config.killSwitchMaxLossSol) {
+    this.latestSolBalance = currentSol;
+    this.latestUsdcBalance = usdcBal;
+
+    const currentEquityUsd = currentSol * this.solPriceUsd + usdcBal;
+    this.latestEquityUsd = currentEquityUsd;
+    const lossUsd = this.startingEquityUsd - currentEquityUsd;
+
+    if (lossUsd >= this.config.maxEquityLossUsd) {
       await this.notifier.notifyKillSwitch({
+        startingEquityUsd: this.startingEquityUsd,
+        currentEquityUsd,
+        lossUsd,
+        thresholdUsd: this.config.maxEquityLossUsd,
         startingSol: this.startingSolBalance,
         currentSol,
-        lossSol,
-        thresholdSol: this.config.killSwitchMaxLossSol,
-        reason: `Balance drop exceeded threshold during ${contextLabel}`,
+        startingUsdc: this.startingUsdcBalance,
+        currentUsdc: usdcBal,
+        reason: `Total equity drop exceeded threshold during ${contextLabel}`,
       });
       throw new Error(
-        `KILL_SWITCH_TRIGGERED: SOL dropped by ${lossSol.toFixed(6)} SOL (limit ${this.config.killSwitchMaxLossSol} SOL)`
+        `KILL_SWITCH_TRIGGERED: Total equity dropped by $${lossUsd.toFixed(4)} (limit $${this.config.maxEquityLossUsd.toFixed(2)})`
       );
     }
 
-    if (lossSol >= this.config.killSwitchMaxLossSol * 0.75) {
+    if (lossUsd >= this.config.maxEquityLossUsd * 0.75) {
       this.onKillSwitchNearCb?.({
-        startingSol: this.startingSolBalance,
-        currentSol,
-        lossSol,
-        thresholdSol: this.config.killSwitchMaxLossSol,
+        startingEquityUsd: this.startingEquityUsd,
+        currentEquityUsd,
+        lossUsd,
+        thresholdUsd: this.config.maxEquityLossUsd,
       });
     }
 
@@ -564,10 +660,25 @@ export class LiquidationExecutor {
 
   public getStatsSnapshot() {
     const lossSol = Math.max(0, this.startingSolBalance - this.latestSolBalance);
+    const currentEquityUsd =
+      this.latestEquityUsd > 0
+        ? this.latestEquityUsd
+        : this.latestSolBalance * this.solPriceUsd + this.latestUsdcBalance;
+    const startingEquityUsd =
+      this.startingEquityUsd > 0
+        ? this.startingEquityUsd
+        : this.startingSolBalance * this.solPriceUsd + this.startingUsdcBalance;
+    const equityLossUsd = Math.max(0, startingEquityUsd - currentEquityUsd);
+
     return {
       startingSolBalance: this.startingSolBalance,
       latestSolBalance: this.latestSolBalance,
       latestUsdcBalance: this.latestUsdcBalance,
+      startingEquityUsd,
+      latestEquityUsd: currentEquityUsd,
+      equityLossUsd,
+      maxEquityLossUsd: this.config.maxEquityLossUsd,
+      equityHeadroomUsd: Math.max(0, this.config.maxEquityLossUsd - equityLossUsd),
       lossSol,
       killSwitchMaxLossSol: this.config.killSwitchMaxLossSol,
       killSwitchHeadroomSol: Math.max(0, this.config.killSwitchMaxLossSol - lossSol),
@@ -665,8 +776,13 @@ export class LiquidationExecutor {
     await this.enforceKillSwitch(`pre-execution (${candidate.targetId})`);
     const solUsd = await this.refreshSolUsdPrice();
 
+    const marketKey = this.getMarketBreakdownKey(candidate);
     if (this.config.dryRun) {
       this.paperStats.totalSimulatedOpportunities += 1;
+      this.paperStats.totalLiquidatableSeen += 1;
+      const bucket = this.ensureMarketStats(marketKey);
+      bucket.totalLiquidatableSeen += 1;
+      this.savePaperStats();
     }
 
     try {
@@ -793,11 +909,15 @@ export class LiquidationExecutor {
 
         this.scheduleHonestPaperVerification({
           protocol: candidate.protocol,
+          marketKey,
           targetId: candidate.targetId,
           targetAccount,
           collateralSymbol: candidate.collateralSymbol,
           debtSymbol: candidate.debtSymbol,
           netProfitUsd: netProfitAfterTipUsd,
+          estimatedProfitUsd: netProfitAfterTipUsd + tipUsd,
+          solPriceUsd: solUsd,
+          ourTipLamports: pass2.tipLamports,
           detectedSlot,
           readySlot,
         });
@@ -868,17 +988,53 @@ export class LiquidationExecutor {
     }
   }
 
+  private getMarketBreakdownKey(candidate: LiquidationCandidate): string {
+    if (candidate.protocol === "JupiterLend") {
+      return "Jupiter Lend";
+    }
+    if (candidate.kaminoMarketAddress === KAMINO_DEFAULT_MAIN_MARKET) {
+      return "Kamino Main";
+    }
+    if (candidate.kaminoMarketAddress === KAMINO_JLP_MARKET) {
+      return "Kamino JLP";
+    }
+    if (candidate.kaminoMarketAddress === KAMINO_ALTCOINS_MARKET) {
+      return "Kamino Altcoins";
+    }
+    return `Kamino (${candidate.kaminoMarketAddress.slice(0, 6)})`;
+  }
+
+  private ensureMarketStats(marketKey: string): MarketBreakdownStats {
+    if (!this.paperStats.byMarket[marketKey]) {
+      this.paperStats.byMarket[marketKey] = DEFAULT_MARKET_STATS();
+    }
+    return this.paperStats.byMarket[marketKey];
+  }
+
+  private isLiquidationTransaction(
+    tx: NonNullable<
+      Awaited<ReturnType<import("@solana/web3.js").Connection["getTransaction"]>>
+    >
+  ): boolean {
+    const logs = tx.meta?.logMessages ?? [];
+    return logs.some((line) => /\bliquidate/i.test(line));
+  }
+
   /**
    * Schedules a non-blocking 4-second (~10-slot) on-chain race check after a passing DRY_RUN
    * simulation to determine whether a faster bot already liquidated the target.
    */
   private scheduleHonestPaperVerification(params: {
     protocol: string;
+    marketKey: string;
     targetId: string;
     targetAccount: PublicKey;
     collateralSymbol: string;
     debtSymbol: string;
     netProfitUsd: number;
+    estimatedProfitUsd: number;
+    solPriceUsd: number;
+    ourTipLamports: number;
     detectedSlot: number;
     readySlot: number;
   }): void {
@@ -892,18 +1048,22 @@ export class LiquidationExecutor {
 
   private async verifyHonestPaperRace(params: {
     protocol: string;
+    marketKey: string;
     targetId: string;
     targetAccount: PublicKey;
     collateralSymbol: string;
     debtSymbol: string;
     netProfitUsd: number;
+    estimatedProfitUsd: number;
+    solPriceUsd: number;
+    ourTipLamports: number;
     detectedSlot: number;
     readySlot: number;
   }): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 4_000));
 
     const sigs = await this.rpcManager.withReadConnection("paperRaceCheck", (conn) =>
-      conn.getSignaturesForAddress(params.targetAccount, { limit: 8 }, "confirmed")
+      conn.getSignaturesForAddress(params.targetAccount, { limit: 10 }, "confirmed")
     );
 
     const minRelevantSlot = Math.max(0, params.detectedSlot - 2);
@@ -911,31 +1071,77 @@ export class LiquidationExecutor {
       .filter((s) => s.err === null && s.slot >= minRelevantSlot)
       .sort((a, b) => a.slot - b.slot);
 
-    const earliest = relevantSigs[0];
-    if (earliest && earliest.slot <= params.readySlot + 1) {
-      const winnerSlot = earliest.slot;
+    let competingLiq: {
+      slot: number;
+      signature: string;
+      tx: NonNullable<
+        Awaited<ReturnType<import("@solana/web3.js").Connection["getTransaction"]>>
+      >;
+    } | null = null;
+
+    for (const sigInfo of relevantSigs) {
+      if (sigInfo.slot > params.readySlot + 3) {
+        break;
+      }
+      const tx = await this.rpcManager.withReadConnection("paperRaceTx", (conn) =>
+        conn.getTransaction(sigInfo.signature, {
+          maxSupportedTransactionVersion: 0,
+          commitment: "confirmed",
+        })
+      );
+      if (!tx || !tx.meta || tx.meta.err) continue;
+      if (!this.isLiquidationTransaction(tx)) continue;
+      competingLiq = { slot: sigInfo.slot, signature: sigInfo.signature, tx };
+      break;
+    }
+
+    const marketBucket = this.ensureMarketStats(params.marketKey);
+
+    if (competingLiq) {
+      const winnerSlot = competingLiq.slot;
       const slotLag = Math.max(0, params.readySlot - winnerSlot);
       const prevMissed = this.paperStats.missedRaces;
       this.paperStats.missedRaces = prevMissed + 1;
       this.paperStats.avgSlotLag = Number(
         (((this.paperStats.avgSlotLag * prevMissed) + slotLag) / this.paperStats.missedRaces).toFixed(2)
       );
+      marketBucket.missedRaces += 1;
+
+      const { competitorTipLamports, competitorTipUsd } =
+        this.tipTracker.recordCompetitorWinTransaction({
+          protocol: params.protocol,
+          targetId: params.targetId,
+          targetAccount: params.targetAccount,
+          winningSignature: competingLiq.signature,
+          tx: competingLiq.tx,
+          estimatedProfitUsd: params.estimatedProfitUsd,
+          solPriceUsd: params.solPriceUsd,
+          ourTipLamports: params.ourTipLamports,
+        });
+
+      if (competitorTipUsd > 0) {
+        this.paperStats.honestPaperProfitUsd -= competitorTipUsd;
+        marketBucket.honestPaperProfitUsd -= competitorTipUsd;
+        this.netSimulatedProfitUsd = this.paperStats.honestPaperProfitUsd;
+      }
+
       this.savePaperStats();
 
       console.log(
-        `[Executor] PAPER MISSED RACE (${params.targetId}): winnerSlot=${winnerSlot} <= readySlot+1 (${params.readySlot + 1}), late by ${slotLag} slot(s).`
+        `[Executor] PAPER MISSED RACE (${params.marketKey} | ${params.targetId}): winnerSlot=${winnerSlot} <= readySlot+3 (${params.readySlot + 3}), late by ${slotLag} slot(s), competitorTip=${competitorTipLamports} lamports ($${competitorTipUsd.toFixed(4)}).`
       );
 
       await this.notifier.notifyHonestPaperResult({
         won: false,
-        protocol: params.protocol,
+        protocol: `${params.protocol} (${params.marketKey})`,
         targetId: params.targetId,
         collateralSymbol: params.collateralSymbol,
         debtSymbol: params.debtSymbol,
         netProfitUsd: params.netProfitUsd,
         slotLag,
+        competitorTipUsd,
         honestWins: this.paperStats.truePaperWins,
-        rawPassingSims: this.paperStats.rawPassingSims,
+        totalLiquidatableSeen: this.paperStats.totalLiquidatableSeen,
         honestPaperProfitUsd: this.paperStats.honestPaperProfitUsd,
       });
       return;
@@ -943,23 +1149,25 @@ export class LiquidationExecutor {
 
     this.paperStats.truePaperWins += 1;
     this.paperStats.honestPaperProfitUsd += params.netProfitUsd;
+    marketBucket.truePaperWins += 1;
+    marketBucket.honestPaperProfitUsd += params.netProfitUsd;
     this.simulatedWins = this.paperStats.truePaperWins;
     this.netSimulatedProfitUsd = this.paperStats.honestPaperProfitUsd;
     this.savePaperStats();
 
     console.log(
-      `[Executor] PAPER HONEST WIN #${this.paperStats.truePaperWins} (${params.targetId}): +$${params.netProfitUsd.toFixed(4)} | Honest Total: $${this.paperStats.honestPaperProfitUsd.toFixed(4)}`
+      `[Executor] PAPER HONEST WIN #${this.paperStats.truePaperWins} (${params.marketKey} | ${params.targetId}): +$${params.netProfitUsd.toFixed(4)} | Honest Total: $${this.paperStats.honestPaperProfitUsd.toFixed(4)}`
     );
 
     await this.notifier.notifyHonestPaperResult({
       won: true,
-      protocol: params.protocol,
+      protocol: `${params.protocol} (${params.marketKey})`,
       targetId: params.targetId,
       collateralSymbol: params.collateralSymbol,
       debtSymbol: params.debtSymbol,
       netProfitUsd: params.netProfitUsd,
       honestWins: this.paperStats.truePaperWins,
-      rawPassingSims: this.paperStats.rawPassingSims,
+      totalLiquidatableSeen: this.paperStats.totalLiquidatableSeen,
       honestPaperProfitUsd: this.paperStats.honestPaperProfitUsd,
     });
   }

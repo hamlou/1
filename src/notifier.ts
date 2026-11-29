@@ -46,6 +46,11 @@ export interface TelegramExecutorStatsSnapshot {
   startingSolBalance: number;
   latestSolBalance: number;
   latestUsdcBalance: number;
+  startingEquityUsd: number;
+  latestEquityUsd: number;
+  equityLossUsd: number;
+  maxEquityLossUsd: number;
+  equityHeadroomUsd: number;
   lossSol: number;
   killSwitchMaxLossSol: number;
   killSwitchHeadroomSol: number;
@@ -249,14 +254,14 @@ export class TelegramNotifier {
     readPoolSize: number;
     minProfitUsd: number;
     maxSlippageBps: number;
-    killSwitchSol: number;
+    maxEquityLossUsd: number;
   }): Promise<void> {
     await this.send("INFO", "Solana Flash Liquidator Started", [
       `Wallet: ${params.walletAddress}`,
       `Starting SOL: ${params.startingSol.toFixed(6)} SOL`,
       `Read RPC Pool: ${params.readPoolSize} endpoint(s)`,
       `Min Profit: $${params.minProfitUsd.toFixed(2)} | Max Slippage: ${(params.maxSlippageBps / 100).toFixed(2)}%`,
-      `Kill-Switch Threshold: -${params.killSwitchSol.toFixed(4)} SOL`,
+      `Equity Kill-Switch: -$${params.maxEquityLossUsd.toFixed(2)} USD`,
       "Send /start or /menu to open the Interactive Control App.",
     ]);
   }
@@ -304,23 +309,31 @@ export class TelegramNotifier {
     debtSymbol: string;
     netProfitUsd: number;
     slotLag?: number;
+    competitorTipUsd?: number;
     honestWins: number;
-    rawPassingSims: number;
+    totalLiquidatableSeen: number;
     honestPaperProfitUsd: number;
   }): Promise<void> {
     const winRatePct =
-      params.rawPassingSims > 0
-        ? ((params.honestWins / params.rawPassingSims) * 100).toFixed(1)
+      params.totalLiquidatableSeen > 0
+        ? ((params.honestWins / params.totalLiquidatableSeen) * 100).toFixed(1)
         : "0.0";
     const headline = params.won
       ? `✅ HONEST WIN — ${params.protocol} (${params.collateralSymbol}/${params.debtSymbol})`
       : `❌ MISSED RACE (Late by ${params.slotLag ?? 0} slot${params.slotLag === 1 ? "" : "s"}) — ${params.protocol} (${params.collateralSymbol}/${params.debtSymbol})`;
 
-    await this.send(params.won ? "WIN" : "SIMULATION", headline, [
+    const lines = [
       `Target: ${shortTarget(params.targetId)}`,
       `Sim Net Profit: $${params.netProfitUsd.toFixed(4)}`,
-      `Honest Wins: ${params.honestWins}/${params.rawPassingSims} (${winRatePct}%) | Honest Profit: $${params.honestPaperProfitUsd.toFixed(4)}`,
-    ]);
+    ];
+    if (!params.won && (params.competitorTipUsd ?? 0) > 0) {
+      lines.push(`Competitor Tip Paid (Deducted): -$${(params.competitorTipUsd ?? 0).toFixed(4)}`);
+    }
+    lines.push(
+      `Honest Wins: ${params.honestWins}/${params.totalLiquidatableSeen} (${winRatePct}%) | Honest Profit: $${params.honestPaperProfitUsd.toFixed(4)}`
+    );
+
+    await this.send(params.won ? "WIN" : "SIMULATION", headline, lines);
   }
 
   public async notifyLiveWin(params: {
@@ -344,17 +357,21 @@ export class TelegramNotifier {
   }
 
   public async notifyKillSwitch(params: {
+    startingEquityUsd: number;
+    currentEquityUsd: number;
+    lossUsd: number;
+    thresholdUsd: number;
     startingSol: number;
     currentSol: number;
-    lossSol: number;
-    thresholdSol: number;
+    startingUsdc: number;
+    currentUsdc: number;
     reason: string;
   }): Promise<void> {
-    await this.send("CRITICAL", "KILL-SWITCH TRIGGERED — BOT HALTED", [
+    await this.send("CRITICAL", "EQUITY KILL-SWITCH TRIGGERED — BOT HALTED", [
       `Reason: ${params.reason}`,
-      `Starting SOL: ${params.startingSol.toFixed(6)} SOL`,
-      `Current SOL: ${params.currentSol.toFixed(6)} SOL`,
-      `Loss: -${params.lossSol.toFixed(6)} SOL (limit: -${params.thresholdSol.toFixed(6)} SOL)`,
+      `Starting Equity: $${params.startingEquityUsd.toFixed(4)} (${params.startingSol.toFixed(6)} SOL + ${params.startingUsdc.toFixed(4)} USDC)`,
+      `Current Equity: $${params.currentEquityUsd.toFixed(4)} (${params.currentSol.toFixed(6)} SOL + ${params.currentUsdc.toFixed(4)} USDC)`,
+      `Net Equity Loss: -$${params.lossUsd.toFixed(4)} (limit: -$${params.thresholdUsd.toFixed(2)})`,
       "Immediate manual inspection required before restarting.",
     ]);
   }
@@ -458,17 +475,17 @@ export class TelegramNotifier {
   }
 
   public notifyKillSwitchWarning(info: {
-    startingSol: number;
-    currentSol: number;
-    lossSol: number;
-    thresholdSol: number;
+    startingEquityUsd: number;
+    currentEquityUsd: number;
+    lossUsd: number;
+    thresholdUsd: number;
   }): void {
     this.reportHealthEvent({
       serviceKey: "wallet:killswitch-near",
-      serviceName: "Burner SOL Kill-Switch Headroom",
+      serviceName: "Total Equity Kill-Switch Headroom",
       kind: "error",
       critical: true,
-      detail: `SOL loss -${info.lossSol.toFixed(6)} SOL is near -${info.thresholdSol.toFixed(6)} SOL kill-switch (bal=${info.currentSol.toFixed(6)} SOL, start=${info.startingSol.toFixed(6)} SOL).`,
+      detail: `Equity loss -$${info.lossUsd.toFixed(4)} is near -$${info.thresholdUsd.toFixed(2)} kill-switch (current=$${info.currentEquityUsd.toFixed(4)}, start=$${info.startingEquityUsd.toFixed(4)}).`,
     });
   }
 
@@ -586,13 +603,13 @@ export class TelegramNotifier {
       });
     }
 
-    // 6. Burner SOL dropping near kill-switch (>= 75% of threshold consumed)
-    if (stats.lossSol >= stats.killSwitchMaxLossSol * 0.75) {
+    // 6. Total Equity dropping near kill-switch (>= 75% of threshold consumed)
+    if (!this.dryRun && stats.equityLossUsd >= stats.maxEquityLossUsd * 0.75) {
       this.notifyKillSwitchWarning({
-        startingSol: stats.startingSolBalance,
-        currentSol: stats.latestSolBalance,
-        lossSol: stats.lossSol,
-        thresholdSol: stats.killSwitchMaxLossSol,
+        startingEquityUsd: stats.startingEquityUsd,
+        currentEquityUsd: stats.latestEquityUsd,
+        lossUsd: stats.equityLossUsd,
+        thresholdUsd: stats.maxEquityLossUsd,
       });
     }
   }
@@ -804,17 +821,28 @@ export class TelegramNotifier {
     title: string
   ): string {
     const winRatePct =
-      paper.rawPassingSims > 0
-        ? ((paper.truePaperWins / paper.rawPassingSims) * 100).toFixed(1)
+      paper.totalLiquidatableSeen > 0
+        ? ((paper.truePaperWins / paper.totalLiquidatableSeen) * 100).toFixed(1)
         : "0.0";
+    const marketLines = Object.entries(paper.byMarket ?? {})
+      .map(([market, m]) => {
+        const mWinRate =
+          m.totalLiquidatableSeen > 0
+            ? ((m.truePaperWins / m.totalLiquidatableSeen) * 100).toFixed(0)
+            : "0";
+        return `  · ${escapeHtml(market)}: ${m.truePaperWins}/${m.totalLiquidatableSeen} (${mWinRate}%) | miss ${m.missedRaces} | $${m.honestPaperProfitUsd.toFixed(2)}`;
+      })
+      .join("\n");
+
     return (
       `\n\n<b>${title}</b>\n` +
-      `• Opportunities: <b>${paper.totalSimulatedOpportunities}</b> | Raw Passing Sims: <b>${paper.rawPassingSims}</b>\n` +
-      `• Honest Wins: <b>${paper.truePaperWins}</b> (Win Rate: <b>${winRatePct}%</b>)\n` +
+      `• Liquidatable Seen: <b>${paper.totalLiquidatableSeen}</b> | Raw Passing Sims: <b>${paper.rawPassingSims}</b>\n` +
+      `• Honest Wins: <b>${paper.truePaperWins}/${paper.totalLiquidatableSeen}</b> (Win Rate: <b>${winRatePct}%</b>)\n` +
       `• Missed Races: <b>${paper.missedRaces}</b> | Avg Slot Lag: <code>${paper.avgSlotLag.toFixed(2)} slots</code>\n` +
       `• Skipped: <b>${paper.skippedOver1232Bytes}</b> (&gt;1232B) | <b>${paper.skippedUnprofitableOrReverted}</b> (unprof/rev)\n` +
       `• Honest Paper Profit: <b>$${paper.honestPaperProfitUsd.toFixed(4)}</b> (Virtual Bal: <b>$${paper.virtualCurrentBalanceUsd.toFixed(2)}</b>)\n` +
-      `• Raw Sim Gross: <code>$${paper.grossSimulatedProfitUsd.toFixed(4)}</code> | Virtual Tips: <code>$${paper.virtualJitoTipsPaidUsd.toFixed(4)}</code>`
+      `• Raw Sim Gross: <code>$${paper.grossSimulatedProfitUsd.toFixed(4)}</code> | Virtual Tips: <code>$${paper.virtualJitoTipsPaidUsd.toFixed(4)}</code>` +
+      (marketLines ? `\n<b>By Market</b>\n${marketLines}` : "")
     );
   }
 
@@ -888,10 +916,10 @@ export class TelegramNotifier {
           `<b>Balances</b>\n` +
           `• SOL: <code>${stats.latestSolBalance.toFixed(6)} SOL</code> (~$${solUsdValue.toFixed(2)})\n` +
           `• USDC: <code>${stats.latestUsdcBalance.toFixed(4)} USDC</code>\n\n` +
-          `<b>Kill-Switch Safety</b>\n` +
-          `• Start SOL: <code>${stats.startingSolBalance.toFixed(6)}</code>\n` +
-          `• Loss Used: <code>-${stats.lossSol.toFixed(6)} / -${stats.killSwitchMaxLossSol.toFixed(4)} SOL</code>\n` +
-          `• Headroom: <code>${stats.killSwitchHeadroomSol.toFixed(6)} SOL</code>\n\n` +
+          `<b>Equity Kill-Switch Safety</b>\n` +
+          `• Start Equity: <code>$${stats.startingEquityUsd.toFixed(4)}</code>\n` +
+          `• Loss Used: <code>-$${stats.equityLossUsd.toFixed(4)} / -$${stats.maxEquityLossUsd.toFixed(2)} USD</code>\n` +
+          `• Headroom: <code>$${stats.equityHeadroomUsd.toFixed(4)} USD</code>\n\n` +
           `<b>Activity</b>\n` +
           `• Total Scans: <b>${scanner.totalScans}</b>\n` +
           `• ${this.dryRun ? "Sim Wins" : "Live Wins"}: <b>${wins}</b>\n` +

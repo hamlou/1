@@ -11,10 +11,10 @@ Modular, production-grade Solana liquidation bot targeting small-to-medium under
    `[ComputeBudget + PriorityFee] -> [Flash Borrow] -> [Liquidate Underwater Position] -> [Jupiter Swap Received Collateral -> Debt Asset] -> [Repay Flash Loan + Fee]`
 2. **Mandatory Pre-Flight Simulation (`simulateTransaction`)**  
    Every candidate transaction must pass `simulateTransaction` on the dedicated Helius RPC **and** prove net profit (liquidation bonus minus DEX swap slippage, flash loan fee, and SOL priority gas) is at least **`$0.75 USD`** (`MIN_PROFIT_USD`).
-3. **Automated Wallet Kill-Switch**  
-   Records starting SOL balance on boot. If the wallet balance ever drops by more than **`0.01 SOL`** (`KILL_SWITCH_MAX_LOSS_SOL`), the bot halts immediately and sends a critical Telegram alert.
+3. **Total Equity Kill-Switch (`MAX_EQUITY_LOSS_USD`)**  
+   Records starting total equity (`SOL_USD + USDC_BALANCE`) on boot and verifies the burner wallet's USDC ATA already exists in live mode (so creating one mid-trade never burns ~0.00204 SOL rent). If net equity ever drops by **`$0.15 USD`** (`MAX_EQUITY_LOSS_USD`), the bot halts immediately and sends a critical Telegram alert.
 4. **ATA Rent Protection (`src/config.ts`)**  
-   Restricts scanning and liquidation exclusively to high-liquidity allowlisted mints (`SOL`, `USDC`, `USDT`, `JitoSOL`, `mSOL`, `WBTC`, `WETH`) so ~0.002 SOL per account is never wasted opening Associated Token Accounts for illiquid meme coins.
+   Restricts scanning and liquidation exclusively to `ALLOWED_TOKENS` (defaults to `SOL,USDC` for $1-budget safety, with optional `JitoSOL,mSOL,JLP,USDT,WBTC,WETH` expansion) and caps non-profit-funded fallback Jito tips at `100,000` lamports (`MAX_JITO_TIP_LAMPORTS=100000`, while profit-funded single-tx tips stay uncapped up to 25% of simulated net profit).
 5. **Multi-RPC Load Balancer (`src/rpc-manager.ts`)**  
    Rotates read-heavy vault and obligation scans across `RPC_ENDPOINTS` with weighted round-robin scheduling and exponential backoff on HTTP 429 rate limits, while reserving your **Helius** endpoint exclusively for `simulateTransaction` and `sendTransaction`.
 6. **Two-Tier Kamino & Jupiter Lend Scanner (`src/scanner.ts`)**  
@@ -84,7 +84,7 @@ Before setting `DRY_RUN=false`:
    DRY_RUN=false
    WALLET_KEYPAIR_PATH=./burner-keypair.json
    ```
-4. Verify `MIN_PROFIT_USD=0.75`, `MAX_SLIPPAGE_BPS=150`, and `KILL_SWITCH_MAX_LOSS_SOL=0.01`, then run:
+4. Verify `MIN_PROFIT_USD=0.75`, `MAX_SLIPPAGE_BPS=150`, `MAX_EQUITY_LOSS_USD=0.15`, `MAX_JITO_TIP_LAMPORTS=100000`, and `ALLOWED_TOKENS=SOL,USDC` (plus an existing USDC ATA on the burner wallet), then run:
    ```bash
    npm run build && npm start
    ```

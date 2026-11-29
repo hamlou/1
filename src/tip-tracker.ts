@@ -115,10 +115,48 @@ export class CompetitorTipTracker {
     );
     if (!tx || !tx.meta || tx.meta.err) return;
 
-    const competitorTipLamports = this.extractJitoTipLamports(tx);
-    if (competitorTipLamports <= 0) return;
+    this.recordCompetitorWinTransaction({
+      protocol: params.protocol,
+      targetId: params.targetId,
+      targetAccount: params.targetAccount,
+      winningSignature: candidateSig.signature,
+      tx,
+      estimatedProfitUsd: params.estimatedProfitUsd,
+      solPriceUsd: params.solPriceUsd,
+      ourTipLamports: params.ourTipLamports,
+    });
+  }
 
-    this.trackedSignatures.add(candidateSig.signature);
+  /**
+   * Records a competitor's winning Jito tip from an already-fetched transaction (used by both
+   * live race misses and Paper Mode competitor calibration). Returns the extracted tip in USD.
+   */
+  public recordCompetitorWinTransaction(params: {
+    protocol: string;
+    targetId: string;
+    targetAccount: PublicKey;
+    winningSignature: string;
+    tx: NonNullable<
+      Awaited<ReturnType<import("@solana/web3.js").Connection["getTransaction"]>>
+    >;
+    estimatedProfitUsd: number;
+    solPriceUsd: number;
+    ourTipLamports: number;
+  }): { competitorTipLamports: number; competitorTipUsd: number } {
+    if (this.trackedSignatures.has(params.winningSignature)) {
+      const lamports = this.extractJitoTipLamports(params.tx);
+      return {
+        competitorTipLamports: lamports,
+        competitorTipUsd: (lamports / 1e9) * params.solPriceUsd,
+      };
+    }
+
+    const competitorTipLamports = this.extractJitoTipLamports(params.tx);
+    if (competitorTipLamports <= 0) {
+      return { competitorTipLamports: 0, competitorTipUsd: 0 };
+    }
+
+    this.trackedSignatures.add(params.winningSignature);
 
     const competitorTipUsd = (competitorTipLamports / 1e9) * params.solPriceUsd;
     const profitBaseUsd = Math.max(0.01, params.estimatedProfitUsd);
@@ -132,7 +170,7 @@ export class CompetitorTipTracker {
       protocol: params.protocol,
       targetId: params.targetId,
       targetAccount: params.targetAccount.toBase58(),
-      winningSignature: candidateSig.signature,
+      winningSignature: params.winningSignature,
       competitorTipLamports,
       competitorTipUsd,
       estimatedProfitUsd: params.estimatedProfitUsd,
@@ -149,11 +187,13 @@ export class CompetitorTipTracker {
     fs.appendFileSync(this.logFilePath, `${JSON.stringify(record)}\n`, "utf-8");
 
     console.log(
-      `[TipTracker] Competitor beat us on ${params.targetId} (sig=${candidateSig.signature.slice(0, 8)}...): paid ${competitorTipLamports} lamports ($${competitorTipUsd.toFixed(4)}, ${tipBpsOfProfit} bps of ~$${params.estimatedProfitUsd.toFixed(2)} bonus).`
+      `[TipTracker] Competitor beat us on ${params.targetId} (sig=${params.winningSignature.slice(0, 8)}...): paid ${competitorTipLamports} lamports ($${competitorTipUsd.toFixed(4)}, ${tipBpsOfProfit} bps of ~$${params.estimatedProfitUsd.toFixed(2)} bonus).`
     );
+
+    return { competitorTipLamports, competitorTipUsd };
   }
 
-  private extractJitoTipLamports(
+  public extractJitoTipLamports(
     tx: NonNullable<
       Awaited<ReturnType<import("@solana/web3.js").Connection["getTransaction"]>>
     >

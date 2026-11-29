@@ -164,6 +164,7 @@ export interface BotConfig {
   minProfitUsd: number;
   maxSlippageBps: number;
   killSwitchMaxLossSol: number;
+  maxEquityLossUsd: number;
   scanIntervalMs: number;
   nearLiquidationHf: number;
   liquidatableHf: number;
@@ -353,7 +354,7 @@ export function loadConfig(): BotConfig {
   const jitoTipStreamUrl =
     process.env.JITO_TIP_STREAM_URL?.trim() || DEFAULT_JITO_TIP_STREAM_URL;
   const maxJitoTipLamports = Math.round(
-    parsePositiveNumber("MAX_JITO_TIP_LAMPORTS", process.env.MAX_JITO_TIP_LAMPORTS, 5_000_000)
+    parsePositiveNumber("MAX_JITO_TIP_LAMPORTS", process.env.MAX_JITO_TIP_LAMPORTS, 100_000)
   );
   if (maxJitoTipLamports < 10_000) {
     throw new Error(
@@ -382,6 +383,11 @@ export function loadConfig(): BotConfig {
     "MAX_SOL_LOSS",
     process.env.MAX_SOL_LOSS ?? process.env.KILL_SWITCH_MAX_LOSS_SOL,
     0.002
+  );
+  const maxEquityLossUsd = parsePositiveNumber(
+    "MAX_EQUITY_LOSS_USD",
+    process.env.MAX_EQUITY_LOSS_USD,
+    0.15
   );
   const scanIntervalMs = Math.round(
     parsePositiveNumber("SCAN_INTERVAL_MS", process.env.SCAN_INTERVAL_MS, 3000)
@@ -449,6 +455,7 @@ export function loadConfig(): BotConfig {
     minProfitUsd,
     maxSlippageBps: requestedSlippageBps,
     killSwitchMaxLossSol,
+    maxEquityLossUsd,
     scanIntervalMs,
     nearLiquidationHf,
     liquidatableHf,
