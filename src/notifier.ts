@@ -845,13 +845,20 @@ export class TelegramNotifier {
       })
       .join("\n");
 
+    const topFailures = Object.entries(paper.failureHistogram ?? {})
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 3)
+      .map(([reason, count]) => `${escapeHtml(reason)} (${count})`)
+      .join(", ");
+
     return (
       `\n\n<b>${title}</b>\n` +
-      `• Liquidatable Seen: <b>${paper.totalLiquidatableSeen}</b> | Raw Passing Sims: <b>${paper.rawPassingSims}</b>\n` +
+      `• Fresh Targets Seen: <b>${paper.totalLiquidatableSeen}</b> (Stale &gt;60s ignored: <b>${paper.staleTargetsIgnored ?? 0}</b>) | Raw Passing Sims: <b>${paper.rawPassingSims}</b>\n` +
       `• Win rate vs all seen: <b>${paper.truePaperWins}/${paper.totalLiquidatableSeen}</b> (${seenWinRatePct}%)\n` +
       `• Win rate vs contested: <b>${paper.truePaperWins}/${contested}</b> (${contestedWinRatePct}%)\n` +
       `• Missed Races: <b>${paper.missedRaces}</b> | Avg Slot Lag: <code>${paper.avgSlotLag.toFixed(2)} slots</code>\n` +
       `• Skipped: <b>${paper.skippedOver1232Bytes}</b> (&gt;1232B) | <b>${paper.skippedUnprofitableOrReverted}</b> (unprof/rev)\n` +
+      (topFailures ? `• Top Failures: <code>${topFailures}</code>\n` : "") +
       `• Honest Paper Profit: <b>$${paper.honestPaperProfitUsd.toFixed(4)}</b> (Virtual Bal: <b>$${paper.virtualCurrentBalanceUsd.toFixed(2)}</b>)\n` +
       `• Raw Sim Gross: <code>$${paper.grossSimulatedProfitUsd.toFixed(4)}</code> | Virtual Tips: <code>$${paper.virtualJitoTipsPaidUsd.toFixed(4)}</code>` +
       (marketLines ? `\n<b>By Market</b>\n${marketLines}` : "")

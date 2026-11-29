@@ -118,10 +118,27 @@ export interface MarketBreakdownStats {
   honestPaperProfitUsd: number;
 }
 
+export interface TargetTimingRecord {
+  marketKey: string;
+  firstSeenAtMs: number;
+  lastSeenAtMs: number;
+  firstSeenAtIso: string;
+  lastSeenAtIso: string;
+  ageSeconds: number;
+  stale: boolean;
+  countedInDenominator: boolean;
+  won?: boolean;
+  lastFailureReason?: string;
+  consecutiveSameFailures: number;
+  backoffUntilMs: number;
+  backoffUntilIso?: string;
+}
+
 export interface PaperModeStats {
   virtualStartingBalanceUsd: number;
   totalSimulatedOpportunities: number;
   totalLiquidatableSeen: number;
+  staleTargetsIgnored: number;
   passingSimulations: number;
   rawPassingSims: number;
   truePaperWins: number;
@@ -133,7 +150,9 @@ export interface PaperModeStats {
   grossSimulatedProfitUsd: number;
   virtualJitoTipsPaidUsd: number;
   netPaperProfitUsd: number;
+  failureHistogram: Record<string, number>;
   byMarket: Record<string, MarketBreakdownStats>;
+  targetTimings: Record<string, TargetTimingRecord>;
   lastUpdatedAt: string;
 }
 
@@ -148,6 +167,7 @@ const DEFAULT_PAPER_STATS = (): PaperModeStats => ({
   virtualStartingBalanceUsd: 1.0,
   totalSimulatedOpportunities: 0,
   totalLiquidatableSeen: 0,
+  staleTargetsIgnored: 0,
   passingSimulations: 0,
   rawPassingSims: 0,
   truePaperWins: 0,
@@ -159,12 +179,14 @@ const DEFAULT_PAPER_STATS = (): PaperModeStats => ({
   grossSimulatedProfitUsd: 0,
   virtualJitoTipsPaidUsd: 0,
   netPaperProfitUsd: 0,
+  failureHistogram: {},
   byMarket: {
     "Jupiter Lend": DEFAULT_MARKET_STATS(),
     "Kamino Main": DEFAULT_MARKET_STATS(),
     "Kamino JLP": DEFAULT_MARKET_STATS(),
     "Kamino Altcoins": DEFAULT_MARKET_STATS(),
   },
+  targetTimings: {},
   lastUpdatedAt: new Date().toISOString(),
 });
 
@@ -211,7 +233,7 @@ export class LiquidationExecutor {
   private matchedLiquidationIxLogCount = 0;
   private readonly paperStatsPath = path.resolve("data", "paper-stats.json");
   private paperStats: PaperModeStats;
-  private lastAssemblySkipReason: "over_1232" | "other" = "other";
+  private lastAssemblySkipReason = "other";
   private onHealthEventCb:
     | ((event: {
         serviceKey: string;
@@ -284,6 +306,14 @@ export class LiquidationExecutor {
         ...parsed,
         rawPassingSims,
         totalLiquidatableSeen,
+        failureHistogram:
+          parsed.failureHistogram && typeof parsed.failureHistogram === "object"
+            ? parsed.failureHistogram
+            : {},
+        targetTimings:
+          parsed.targetTimings && typeof parsed.targetTimings === "object"
+            ? parsed.targetTimings
+            : {},
         byMarket: mergedByMarket,
         virtualStartingBalanceUsd:
           typeof parsed.virtualStartingBalanceUsd === "number" && parsed.virtualStartingBalanceUsd > 0
@@ -791,22 +821,24 @@ export class LiquidationExecutor {
     }
 
     const now = Date.now();
+    const existingTiming = this.paperStats.targetTimings[candidate.targetId];
+    if (existingTiming && existingTiming.backoffUntilMs > now) {
+      return false;
+    }
+
     const lastAttempt = this.recentlyAttempted.get(candidate.targetId) ?? 0;
     // 60s cooldown so skipped/unprofitable targets don't spam RPC calls every 3s
     if (now - lastAttempt < 60_000) return false;
     this.recentlyAttempted.set(candidate.targetId, now);
 
-    await this.enforceKillSwitch(`pre-execution (${candidate.targetId})`);
-    const solUsd = await this.refreshSolUsdPrice();
-
     const marketKey = this.getMarketBreakdownKey(candidate);
     if (this.config.dryRun) {
       this.paperStats.totalSimulatedOpportunities += 1;
-      this.paperStats.totalLiquidatableSeen += 1;
-      const bucket = this.ensureMarketStats(marketKey);
-      bucket.totalLiquidatableSeen += 1;
-      this.savePaperStats();
+      this.trackUniqueTargetAndStaleness(candidate.targetId, marketKey, now);
     }
+
+    await this.enforceKillSwitch(`pre-execution (${candidate.targetId})`);
+    const solUsd = await this.refreshSolUsdPrice();
 
     try {
       // Pass 1: Assemble single-tx atomic bundle (with profit-funded Jito tip + jitodontfront)
@@ -823,7 +855,7 @@ export class LiquidationExecutor {
           } else {
             this.paperStats.skippedUnprofitableOrReverted += 1;
           }
-          this.savePaperStats();
+          this.recordTargetFailure(candidate.targetId, this.lastAssemblySkipReason, now);
         }
         return true;
       }
@@ -837,7 +869,11 @@ export class LiquidationExecutor {
         );
         if (this.config.dryRun) {
           this.paperStats.skippedUnprofitableOrReverted += 1;
-          this.savePaperStats();
+          this.recordTargetFailure(
+            candidate.targetId,
+            this.extractSimRevertReason(sim1.logs, sim1.err),
+            now
+          );
         }
         return true;
       }
@@ -860,7 +896,7 @@ export class LiquidationExecutor {
       if (!profitable) {
         if (this.config.dryRun) {
           this.paperStats.skippedUnprofitableOrReverted += 1;
-          this.savePaperStats();
+          this.recordTargetFailure(candidate.targetId, "bonus_below_min_profit", now);
         }
         await this.notifier.notifySimulation({
           protocol: candidate.protocol,
@@ -891,7 +927,7 @@ export class LiquidationExecutor {
           } else {
             this.paperStats.skippedUnprofitableOrReverted += 1;
           }
-          this.savePaperStats();
+          this.recordTargetFailure(candidate.targetId, this.lastAssemblySkipReason, now);
         }
         return true;
       }
@@ -905,7 +941,11 @@ export class LiquidationExecutor {
         );
         if (this.config.dryRun) {
           this.paperStats.skippedUnprofitableOrReverted += 1;
-          this.savePaperStats();
+          this.recordTargetFailure(
+            candidate.targetId,
+            this.extractSimRevertReason(sim2.logs, sim2.err),
+            now
+          );
         }
         return true;
       }
@@ -1005,10 +1045,105 @@ export class LiquidationExecutor {
       if (message.startsWith("KILL_SWITCH_TRIGGERED")) {
         throw err;
       }
+      if (this.config.dryRun) {
+        const errReason = /429|too many requests/i.test(message)
+          ? "rpc_429"
+          : `error:${message.slice(0, 60)}`;
+        this.recordTargetFailure(candidate.targetId, errReason, now);
+      }
       console.error(`[Executor] Error handling ${candidate.targetId}: ${message}`);
       await this.enforceKillSwitch(`error-recovery (${candidate.targetId})`);
       return true;
     }
+  }
+
+  private trackUniqueTargetAndStaleness(
+    targetId: string,
+    marketKey: string,
+    now: number
+  ): void {
+    const marketBucket = this.ensureMarketStats(marketKey);
+    const existing = this.paperStats.targetTimings[targetId];
+    if (!existing) {
+      this.paperStats.targetTimings[targetId] = {
+        marketKey,
+        firstSeenAtMs: now,
+        lastSeenAtMs: now,
+        firstSeenAtIso: new Date(now).toISOString(),
+        lastSeenAtIso: new Date(now).toISOString(),
+        ageSeconds: 0,
+        stale: false,
+        countedInDenominator: true,
+        consecutiveSameFailures: 0,
+        backoffUntilMs: 0,
+      };
+      this.paperStats.totalLiquidatableSeen += 1;
+      marketBucket.totalLiquidatableSeen += 1;
+      this.savePaperStats();
+      return;
+    }
+
+    existing.lastSeenAtMs = now;
+    existing.lastSeenAtIso = new Date(now).toISOString();
+    existing.ageSeconds = Math.max(0, Math.round((now - existing.firstSeenAtMs) / 1000));
+
+    // Any target still liquidatable after 60s is stale (dust/bad debt/protocol mismatch),
+    // not a real liquidation opportunity — keep it out of the win-rate denominator.
+    if (!existing.won && now - existing.firstSeenAtMs > 60_000) {
+      if (!existing.stale) {
+        existing.stale = true;
+        this.paperStats.staleTargetsIgnored += 1;
+      }
+      if (existing.countedInDenominator) {
+        existing.countedInDenominator = false;
+        this.paperStats.totalLiquidatableSeen = Math.max(
+          0,
+          this.paperStats.totalLiquidatableSeen - 1
+        );
+        marketBucket.totalLiquidatableSeen = Math.max(
+          0,
+          marketBucket.totalLiquidatableSeen - 1
+        );
+      }
+    }
+    this.savePaperStats();
+  }
+
+  private recordTargetFailure(targetId: string, reason: string, now: number): void {
+    this.paperStats.failureHistogram[reason] =
+      (this.paperStats.failureHistogram[reason] ?? 0) + 1;
+
+    const timing = this.paperStats.targetTimings[targetId];
+    if (timing) {
+      if (timing.lastFailureReason === reason) {
+        timing.consecutiveSameFailures += 1;
+      } else {
+        timing.lastFailureReason = reason;
+        timing.consecutiveSameFailures = 1;
+      }
+
+      if (timing.consecutiveSameFailures >= 3) {
+        const exponent = timing.consecutiveSameFailures - 3;
+        const backoffMs = Math.min(24 * 60 * 60_000, 30 * 60_000 * Math.pow(2, exponent));
+        timing.backoffUntilMs = now + backoffMs;
+        timing.backoffUntilIso = new Date(timing.backoffUntilMs).toISOString();
+        console.log(
+          `[Executor] Backing off ${targetId} for ${Math.round(backoffMs / 60_000)}m after ${timing.consecutiveSameFailures} consecutive "${reason}" failures.`
+        );
+      }
+    }
+
+    this.savePaperStats();
+  }
+
+  private extractSimRevertReason(logs: string[] | null | undefined, err: unknown): string {
+    for (const line of logs ?? []) {
+      const anchorMatch = line.match(/AnchorError occurred\. Error Code: ([^.]+)\./);
+      if (anchorMatch) {
+        return `sim_revert:${anchorMatch[1]}`;
+      }
+    }
+    return `sim_revert:${JSON.stringify(err).slice(0, 60)}`;
   }
 
   private getMarketBreakdownKey(candidate: LiquidationCandidate): string {
@@ -1182,6 +1317,11 @@ export class LiquidationExecutor {
     this.paperStats.honestPaperProfitUsd += params.netProfitUsd;
     marketBucket.truePaperWins += 1;
     marketBucket.honestPaperProfitUsd += params.netProfitUsd;
+    const timing = this.paperStats.targetTimings[params.targetId];
+    if (timing) {
+      timing.won = true;
+      timing.consecutiveSameFailures = 0;
+    }
     this.simulatedWins = this.paperStats.truePaperWins;
     this.netSimulatedProfitUsd = this.paperStats.honestPaperProfitUsd;
     this.savePaperStats();
@@ -1361,6 +1501,7 @@ export class LiquidationExecutor {
       this.computeJitoTipLamports(estProfitBeforeTipUsd, solUsd, isProfitFundedTip);
 
     if (tipLamports === null) {
+      this.lastAssemblySkipReason = "bonus_below_min";
       return null;
     }
 
@@ -1427,6 +1568,7 @@ export class LiquidationExecutor {
               `[Executor] No Jupiter swap route for ${candidate.collateralSymbol} -> ${candidate.debtSymbol}`
             );
           }
+          this.lastAssemblySkipReason = "no_swap_route";
           continue;
         }
 
@@ -1435,6 +1577,7 @@ export class LiquidationExecutor {
           console.warn(
             `[Executor] Skipping ${candidate.targetId}: swap price impact ${priceImpactPct.toFixed(2)}% exceeds ${(this.config.maxSlippageBps / 100).toFixed(2)}% cap.`
           );
+          this.lastAssemblySkipReason = "slippage_cap";
           return null;
         }
 
@@ -1443,6 +1586,7 @@ export class LiquidationExecutor {
           console.log(
             `[Executor] Pre-sim skip ${candidate.targetId}: expected swap output (${expectedOutRaw}) <= flash repay+fee (${requiredRepayRaw}).`
           );
+          this.lastAssemblySkipReason = "swap_unprofitable";
           return null;
         }
 
@@ -1471,6 +1615,7 @@ export class LiquidationExecutor {
         console.log(
           `[Executor] Pre-sim skip ${candidate.targetId}: est. net after tip $${netProfitAfterTipBeforeGasUsd.toFixed(4)} cannot clear minProfit $${this.config.minProfitUsd.toFixed(2)}.`
         );
+        this.lastAssemblySkipReason = "bonus_below_min";
         return null;
       }
 
