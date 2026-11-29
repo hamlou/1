@@ -1,5 +1,6 @@
 import { BotConfig } from "./config.js";
 import { RpcEndpointHealth } from "./rpc-manager.js";
+import { PaperModeStats } from "./executor.js";
 
 export type AlertSeverity = "INFO" | "SIMULATION" | "WIN" | "WARN" | "CRITICAL";
 
@@ -57,6 +58,11 @@ export interface TelegramExecutorStatsSnapshot {
   tipTrackerSamples: number;
   tipTrackerRecommendedBps: number | null;
   solPriceUsd: number;
+  paperStats?: PaperModeStats & {
+    virtualCurrentBalanceUsd: number;
+    realisticLiveLowUsd: number;
+    realisticLiveHighUsd: number;
+  };
 }
 
 export interface TelegramExecutorHealthSnapshot {
@@ -264,7 +270,21 @@ export class TelegramNotifier {
     unitsConsumed: number;
     wouldBroadcast: boolean;
     reason?: string;
+    paperTotalNetUsd?: number;
+    paperVirtualBalanceUsd?: number;
+    paperPassingCount?: number;
   }): Promise<void> {
+    if (params.wouldBroadcast && params.paperPassingCount !== undefined) {
+      await this.send("SIMULATION", `PAPER WIN #${params.paperPassingCount} — ${params.protocol}`, [
+        `Target: ${params.targetId}`,
+        `Pair: ${params.collateralSymbol} / ${params.debtSymbol}`,
+        `Repay: $${params.repayUsd.toFixed(2)} | Net Profit: +$${params.expectedNetProfitUsd.toFixed(4)}`,
+        `CU Used: ${params.unitsConsumed.toLocaleString("en-US")}`,
+        `Paper Total: $${(params.paperTotalNetUsd ?? 0).toFixed(4)} | Virtual Balance: $${(params.paperVirtualBalanceUsd ?? 1).toFixed(2)}`,
+      ]);
+      return;
+    }
+
     await this.send("SIMULATION", `${params.protocol} Simulation`, [
       `Target: ${params.targetId}`,
       `Pair: ${params.collateralSymbol} collateral / ${params.debtSymbol} debt`,
@@ -747,6 +767,20 @@ export class TelegramNotifier {
     await this.editScreenMessage(messageId, "main");
   }
 
+  private formatPaperStatsBlock(
+    paper: NonNullable<TelegramExecutorStatsSnapshot["paperStats"]>,
+    title: string
+  ): string {
+    return (
+      `\n\n<b>${title}</b>\n` +
+      `• Opportunities: <b>${paper.totalSimulatedOpportunities}</b> | Passing: <b>${paper.passingSimulations}</b>\n` +
+      `• Skipped: <b>${paper.skippedOver1232Bytes}</b> (&gt;1232B) | <b>${paper.skippedUnprofitableOrReverted}</b> (unprof/rev)\n` +
+      `• Gross Sim: <code>$${paper.grossSimulatedProfitUsd.toFixed(4)}</code> | Virtual Tips: <code>$${paper.virtualJitoTipsPaidUsd.toFixed(4)}</code>\n` +
+      `• Net Paper Profit: <b>$${paper.netPaperProfitUsd.toFixed(4)}</b> (Virtual Bal: <b>$${paper.virtualCurrentBalanceUsd.toFixed(2)}</b>)\n` +
+      `• Realistic Live Est. (25%–40%): <code>$${paper.realisticLiveLowUsd.toFixed(2)} – $${paper.realisticLiveHighUsd.toFixed(2)}</code>`
+    );
+  }
+
   private async renderScreen(
     screen: MenuScreen
   ): Promise<{ text: string; reply_markup: { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> } }> {
@@ -801,6 +835,13 @@ export class TelegramNotifier {
       const wins = this.dryRun ? stats.simulatedWins : stats.liveWins;
       const solUsdValue = stats.latestSolBalance * stats.solPriceUsd;
 
+      const paperBlock = stats.paperStats
+        ? this.formatPaperStatsBlock(
+            stats.paperStats,
+            `🧪 Paper Mode ($${stats.paperStats.virtualStartingBalanceUsd.toFixed(2)} Start)`
+          )
+        : "";
+
       return {
         text:
           `📊 <b>Dashboard</b>\n` +
@@ -817,7 +858,8 @@ export class TelegramNotifier {
           `<b>Activity</b>\n` +
           `• Total Scans: <b>${scanner.totalScans}</b>\n` +
           `• ${this.dryRun ? "Sim Wins" : "Live Wins"}: <b>${wins}</b>\n` +
-          `• Net ${this.dryRun ? "Simulated" : "Real"} Profit: <b>$${netProfit.toFixed(4)}</b>`,
+          `• Net ${this.dryRun ? "Simulated" : "Real"} Profit: <b>$${netProfit.toFixed(4)}</b>` +
+          paperBlock,
         reply_markup: {
           inline_keyboard: [
             [
@@ -934,6 +976,10 @@ export class TelegramNotifier {
           ? `${(stats.tipTrackerRecommendedBps / 100).toFixed(2)}% (${stats.tipTrackerRecommendedBps} bps)`
           : "n/a (0 missed-race samples yet)";
 
+      const paperBlock = stats.paperStats
+        ? this.formatPaperStatsBlock(stats.paperStats, "🧪 Paper Mode Summary")
+        : "";
+
       return {
         text:
           `💰 <b>Profits &amp; Jito Tips</b>\n` +
@@ -944,7 +990,8 @@ export class TelegramNotifier {
           `• Live 50th-Pct Tip Floor: <code>${stats.latestJitoP50Lamports} lamports</code> (~$${p50Usd.toFixed(4)})\n` +
           `• Tip Tracker Samples: <b>${stats.tipTrackerSamples}</b>\n` +
           `• Competitor Moving-Avg Bid: <code>${escapeHtml(trackerText)}</code>\n` +
-          `• SOL Reference Price: <code>$${stats.solPriceUsd.toFixed(2)}</code>`,
+          `• SOL Reference Price: <code>$${stats.solPriceUsd.toFixed(2)}</code>` +
+          paperBlock,
         reply_markup: {
           inline_keyboard: [
             [

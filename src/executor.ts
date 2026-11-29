@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { getLiquidateIx, getVaultsProgram } from "@jup-ag/lend/borrow";
 import { getFlashloanIx } from "@jup-ag/lend/flashloan";
 import { KaminoAction } from "@kamino-finance/klend-sdk";
@@ -101,6 +103,30 @@ function kitInstructionToWeb3(ix: KitInstruction): TransactionInstruction {
   });
 }
 
+export interface PaperModeStats {
+  virtualStartingBalanceUsd: number;
+  totalSimulatedOpportunities: number;
+  passingSimulations: number;
+  skippedOver1232Bytes: number;
+  skippedUnprofitableOrReverted: number;
+  grossSimulatedProfitUsd: number;
+  virtualJitoTipsPaidUsd: number;
+  netPaperProfitUsd: number;
+  lastUpdatedAt: string;
+}
+
+const DEFAULT_PAPER_STATS = (): PaperModeStats => ({
+  virtualStartingBalanceUsd: 1.0,
+  totalSimulatedOpportunities: 0,
+  passingSimulations: 0,
+  skippedOver1232Bytes: 0,
+  skippedUnprofitableOrReverted: 0,
+  grossSimulatedProfitUsd: 0,
+  virtualJitoTipsPaidUsd: 0,
+  netPaperProfitUsd: 0,
+  lastUpdatedAt: new Date().toISOString(),
+});
+
 export class LiquidationExecutor {
   private readonly config: BotConfig;
   private readonly rpcManager: RpcManager;
@@ -137,6 +163,9 @@ export class LiquidationExecutor {
   private latestSolBalance: number;
   private latestUsdcBalance = 0;
   private lastWalletBalanceRefreshAt = 0;
+  private readonly paperStatsPath = path.resolve("data", "paper-stats.json");
+  private paperStats: PaperModeStats;
+  private lastAssemblySkipReason: "over_1232" | "other" = "other";
   private onHealthEventCb:
     | ((event: {
         serviceKey: string;
@@ -167,6 +196,43 @@ export class LiquidationExecutor {
     this.startingSolBalance = startingSolBalance;
     this.latestSolBalance = startingSolBalance;
     this.tipTracker = tipTracker ?? new CompetitorTipTracker(rpcManager);
+    this.paperStats = this.loadPaperStats();
+    this.simulatedWins = this.paperStats.passingSimulations;
+    this.netSimulatedProfitUsd = this.paperStats.netPaperProfitUsd;
+  }
+
+  private loadPaperStats(): PaperModeStats {
+    try {
+      fs.mkdirSync(path.dirname(this.paperStatsPath), { recursive: true });
+      if (!fs.existsSync(this.paperStatsPath)) {
+        return DEFAULT_PAPER_STATS();
+      }
+      const raw = fs.readFileSync(this.paperStatsPath, "utf-8");
+      const parsed = JSON.parse(raw) as Partial<PaperModeStats>;
+      return {
+        ...DEFAULT_PAPER_STATS(),
+        ...parsed,
+        virtualStartingBalanceUsd:
+          typeof parsed.virtualStartingBalanceUsd === "number" && parsed.virtualStartingBalanceUsd > 0
+            ? parsed.virtualStartingBalanceUsd
+            : 1.0,
+      };
+    } catch {
+      return DEFAULT_PAPER_STATS();
+    }
+  }
+
+  private savePaperStats(): void {
+    try {
+      this.paperStats.lastUpdatedAt = new Date().toISOString();
+      fs.mkdirSync(path.dirname(this.paperStatsPath), { recursive: true });
+      fs.writeFileSync(this.paperStatsPath, JSON.stringify(this.paperStats, null, 2), "utf-8");
+    } catch (err) {
+      console.warn(
+        "[PaperMode] Failed to persist data/paper-stats.json:",
+        err instanceof Error ? err.message : String(err)
+      );
+    }
   }
 
   public setHealthCallbacks(callbacks: {
@@ -497,6 +563,13 @@ export class LiquidationExecutor {
       tipTrackerSamples: this.tipTracker.getSampleCount(),
       tipTrackerRecommendedBps: this.tipTracker.getRecommendedTipBps(10),
       solPriceUsd: this.solPriceUsd,
+      paperStats: {
+        ...this.paperStats,
+        virtualCurrentBalanceUsd:
+          this.paperStats.virtualStartingBalanceUsd + this.paperStats.netPaperProfitUsd,
+        realisticLiveLowUsd: this.paperStats.netPaperProfitUsd * 0.25,
+        realisticLiveHighUsd: this.paperStats.netPaperProfitUsd * 0.4,
+      },
     };
   }
 
@@ -575,6 +648,10 @@ export class LiquidationExecutor {
     await this.enforceKillSwitch(`pre-execution (${candidate.targetId})`);
     const solUsd = await this.refreshSolUsdPrice();
 
+    if (this.config.dryRun) {
+      this.paperStats.totalSimulatedOpportunities += 1;
+    }
+
     try {
       // Pass 1: Assemble single-tx atomic bundle (with profit-funded Jito tip + jitodontfront)
       // using initial compute unit ceiling to measure exact unitsConsumed.
@@ -583,7 +660,17 @@ export class LiquidationExecutor {
         solUsd,
         this.config.computeUnitLimit
       );
-      if (!pass1) return true;
+      if (!pass1) {
+        if (this.config.dryRun) {
+          if (this.lastAssemblySkipReason === "over_1232") {
+            this.paperStats.skippedOver1232Bytes += 1;
+          } else {
+            this.paperStats.skippedUnprofitableOrReverted += 1;
+          }
+          this.savePaperStats();
+        }
+        return true;
+      }
 
       // Mandatory Pre-Flight Simulation #1 (measures exact unitsConsumed)
       const sim1 = await this.rpcManager.simulateTransaction(pass1.tx);
@@ -592,6 +679,10 @@ export class LiquidationExecutor {
         console.warn(
           `[Executor] Simulation reverted for ${candidate.targetId}: ${JSON.stringify(sim1.err)} | logs: ${logsTail}`
         );
+        if (this.config.dryRun) {
+          this.paperStats.skippedUnprofitableOrReverted += 1;
+          this.savePaperStats();
+        }
         return true;
       }
 
@@ -611,6 +702,10 @@ export class LiquidationExecutor {
       const profitable = netProfitAfterTipUsd >= this.config.minProfitUsd;
 
       if (!profitable) {
+        if (this.config.dryRun) {
+          this.paperStats.skippedUnprofitableOrReverted += 1;
+          this.savePaperStats();
+        }
         await this.notifier.notifySimulation({
           protocol: candidate.protocol,
           targetId: candidate.targetId,
@@ -633,13 +728,58 @@ export class LiquidationExecutor {
         tightCuLimit,
         pass1.tipLamports
       );
-      if (!pass2) return true;
+      if (!pass2) {
+        if (this.config.dryRun) {
+          if (this.lastAssemblySkipReason === "over_1232") {
+            this.paperStats.skippedOver1232Bytes += 1;
+          } else {
+            this.paperStats.skippedUnprofitableOrReverted += 1;
+          }
+          this.savePaperStats();
+        }
+        return true;
+      }
 
       const sim2 = await this.rpcManager.simulateTransaction(pass2.tx);
       if (sim2.err) {
         const logsTail = (sim2.logs ?? []).slice(-6).join(" | ");
         console.warn(
           `[Executor] Final CU-tuned simulation reverted for ${candidate.targetId}: ${JSON.stringify(sim2.err)} | logs: ${logsTail}`
+        );
+        if (this.config.dryRun) {
+          this.paperStats.skippedUnprofitableOrReverted += 1;
+          this.savePaperStats();
+        }
+        return true;
+      }
+
+      if (this.config.dryRun) {
+        this.paperStats.passingSimulations += 1;
+        this.paperStats.grossSimulatedProfitUsd += netProfitAfterTipUsd + tipUsd;
+        this.paperStats.virtualJitoTipsPaidUsd += tipUsd;
+        this.paperStats.netPaperProfitUsd += netProfitAfterTipUsd;
+        this.simulatedWins = this.paperStats.passingSimulations;
+        this.netSimulatedProfitUsd = this.paperStats.netPaperProfitUsd;
+        this.savePaperStats();
+
+        await this.notifier.notifySimulation({
+          protocol: candidate.protocol,
+          targetId: candidate.targetId,
+          collateralSymbol: candidate.collateralSymbol,
+          debtSymbol: candidate.debtSymbol,
+          repayUsd: candidate.repayUsd,
+          expectedNetProfitUsd: netProfitAfterTipUsd,
+          unitsConsumed: tightCuLimit,
+          wouldBroadcast: true,
+          reason: `CU tuned ${rawUnitsConsumed} -> ${tightCuLimit} | virtual Jito tip ${pass2.tipLamports} lamports ($${tipUsd.toFixed(4)})`,
+          paperTotalNetUsd: this.paperStats.netPaperProfitUsd,
+          paperVirtualBalanceUsd:
+            this.paperStats.virtualStartingBalanceUsd + this.paperStats.netPaperProfitUsd,
+          paperPassingCount: this.paperStats.passingSimulations,
+        });
+
+        console.log(
+          `[Executor] PAPER WIN #${this.paperStats.passingSimulations} (${candidate.targetId}): +$${netProfitAfterTipUsd.toFixed(4)} net | Paper Total: $${this.paperStats.netPaperProfitUsd.toFixed(4)} | CU=${tightCuLimit}`
         );
         return true;
       }
@@ -651,19 +791,10 @@ export class LiquidationExecutor {
         debtSymbol: candidate.debtSymbol,
         repayUsd: candidate.repayUsd,
         expectedNetProfitUsd: netProfitAfterTipUsd,
-        unitsConsumed: rawUnitsConsumed,
+        unitsConsumed: tightCuLimit,
         wouldBroadcast: true,
         reason: `CU tuned ${rawUnitsConsumed} -> ${tightCuLimit} | profit-funded tip ${pass2.tipLamports} lamports ($${tipUsd.toFixed(4)})`,
       });
-
-      if (this.config.dryRun) {
-        this.simulatedWins += 1;
-        this.netSimulatedProfitUsd += netProfitAfterTipUsd;
-        console.log(
-          `[Executor] DRY_RUN=true — Skipping Jito bundle for ${candidate.targetId} (CU limit=${tightCuLimit}, net after ${pass2.tipLamports} lamport tip: $${netProfitAfterTipUsd.toFixed(4)}).`
-        );
-        return true;
-      }
 
       // Strict Jito-Only Live Execution (single-tx bundle, never falls back to RPC sendTransaction)
       const preBalanceSol = await this.rpcManager.getWalletSolBalance(this.config.wallet.publicKey);
@@ -818,6 +949,7 @@ export class LiquidationExecutor {
     netProfitAfterTipBeforeGasUsd: number;
     tipLamports: number;
   } | null> {
+    this.lastAssemblySkipReason = "other";
     const signer = this.getActiveSignerPubkey();
     const execConn = this.rpcManager.getExecutionConnection();
     const wsolMintStr = WSOL_MINT.toBase58();
@@ -1067,6 +1199,7 @@ export class LiquidationExecutor {
           `[Executor] ${candidate.targetId} exceeded packet limit (route=${maxAccLabel}, staticKeys=${staticKeysCount}, luts=${prunedAlts.length}/${fetchedAlts.length}, bytes=${sizeLabel}); retrying stricter Jupiter route...`
         );
       } else {
+        this.lastAssemblySkipReason = "over_1232";
         console.warn(
           `[Executor] Skipping ${candidate.targetId}: v0 tx exceeded ${MAX_SOLANA_TX_BYTES} bytes after strictest route (route=${maxAccLabel}, staticKeys=${staticKeysCount}, luts=${prunedAlts.length}/${fetchedAlts.length}, bytes=${sizeLabel}).`
         );
