@@ -204,9 +204,11 @@ export class LiquidationExecutor {
   private latestSolBalance: number;
   private latestUsdcBalance = 0;
   private startingUsdcBalance = 0;
+  private startingSolPriceUsd = 150;
   private startingEquityUsd = 0;
   private latestEquityUsd = 0;
   private lastWalletBalanceRefreshAt = 0;
+  private matchedLiquidationIxLogCount = 0;
   private readonly paperStatsPath = path.resolve("data", "paper-stats.json");
   private paperStats: PaperModeStats;
   private lastAssemblySkipReason: "over_1232" | "other" = "other";
@@ -328,9 +330,11 @@ export class LiquidationExecutor {
     this.tipStreamStopped = false;
     this.tipStreamDisconnectedSinceMs = Date.now();
     await this.refreshSolUsdPrice();
+    this.startingSolPriceUsd = this.solPriceUsd;
     await this.refreshWalletBalances(true);
     this.startingUsdcBalance = this.latestUsdcBalance;
-    this.startingEquityUsd = this.startingSolBalance * this.solPriceUsd + this.startingUsdcBalance;
+    this.startingEquityUsd =
+      this.startingSolBalance * this.startingSolPriceUsd + this.startingUsdcBalance;
     this.latestEquityUsd = this.startingEquityUsd;
 
     if (!this.config.dryRun) {
@@ -506,24 +510,41 @@ export class LiquidationExecutor {
       return this.startingSolBalance;
     }
 
-    const [currentSol, usdcBal] = await Promise.all([
-      this.rpcManager.getWalletSolBalance(this.config.wallet.publicKey),
-      this.rpcManager
-        .withReadConnection("killSwitchUsdc", (conn) =>
-          conn
-            .getTokenAccountBalance(
-              getAssociatedTokenAddressSync(USDC_MINT, this.config.wallet.publicKey),
-              "confirmed"
-            )
-            .catch(() => null)
+    let currentSol = this.latestSolBalance;
+    try {
+      currentSol = await this.rpcManager.getWalletSolBalance(this.config.wallet.publicKey);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(
+        `[KillSwitch] SOL balance check failed, reusing cached balance (${currentSol.toFixed(6)} SOL): ${msg}`
+      );
+    }
+
+    let usdcBal = this.latestUsdcBalance;
+    try {
+      const usdcRes = await this.rpcManager.withReadConnection("killSwitchUsdc", (conn) =>
+        conn.getTokenAccountBalance(
+          getAssociatedTokenAddressSync(USDC_MINT, this.config.wallet.publicKey),
+          "confirmed"
         )
-        .then((res) => res?.value?.uiAmount ?? 0),
-    ]);
+      );
+      usdcBal = usdcRes.value.uiAmount ?? 0;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/could not find account/i.test(msg)) {
+        usdcBal = 0;
+      } else {
+        usdcBal = this.latestUsdcBalance;
+        console.warn(
+          `[KillSwitch] USDC balance check failed, reusing cached balance ($${usdcBal.toFixed(4)}): ${msg}`
+        );
+      }
+    }
 
     this.latestSolBalance = currentSol;
     this.latestUsdcBalance = usdcBal;
 
-    const currentEquityUsd = currentSol * this.solPriceUsd + usdcBal;
+    const currentEquityUsd = currentSol * this.startingSolPriceUsd + usdcBal;
     this.latestEquityUsd = currentEquityUsd;
     const lossUsd = this.startingEquityUsd - currentEquityUsd;
 
@@ -660,14 +681,16 @@ export class LiquidationExecutor {
 
   public getStatsSnapshot() {
     const lossSol = Math.max(0, this.startingSolBalance - this.latestSolBalance);
+    const refSolPrice =
+      this.startingSolPriceUsd > 0 ? this.startingSolPriceUsd : this.solPriceUsd;
     const currentEquityUsd =
       this.latestEquityUsd > 0
         ? this.latestEquityUsd
-        : this.latestSolBalance * this.solPriceUsd + this.latestUsdcBalance;
+        : this.latestSolBalance * refSolPrice + this.latestUsdcBalance;
     const startingEquityUsd =
       this.startingEquityUsd > 0
         ? this.startingEquityUsd
-        : this.startingSolBalance * this.solPriceUsd + this.startingUsdcBalance;
+        : this.startingSolBalance * refSolPrice + this.startingUsdcBalance;
     const equityLossUsd = Math.max(0, startingEquityUsd - currentEquityUsd);
 
     return {
@@ -1017,7 +1040,20 @@ export class LiquidationExecutor {
     >
   ): boolean {
     const logs = tx.meta?.logMessages ?? [];
-    return logs.some((line) => /\bliquidate/i.test(line));
+    for (const line of logs) {
+      if (!line.startsWith("Program log: Instruction:")) continue;
+      if (/liquidat/i.test(line)) {
+        if (this.matchedLiquidationIxLogCount < 20) {
+          this.matchedLiquidationIxLogCount += 1;
+          const ixName = line.slice("Program log: Instruction:".length).trim();
+          console.log(
+            `[PaperMode] Matched liquidation instruction #${this.matchedLiquidationIxLogCount}: ${ixName}`
+          );
+        }
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -1119,12 +1155,6 @@ export class LiquidationExecutor {
           ourTipLamports: params.ourTipLamports,
         });
 
-      if (competitorTipUsd > 0) {
-        this.paperStats.honestPaperProfitUsd -= competitorTipUsd;
-        marketBucket.honestPaperProfitUsd -= competitorTipUsd;
-        this.netSimulatedProfitUsd = this.paperStats.honestPaperProfitUsd;
-      }
-
       this.savePaperStats();
 
       console.log(
@@ -1141,6 +1171,7 @@ export class LiquidationExecutor {
         slotLag,
         competitorTipUsd,
         honestWins: this.paperStats.truePaperWins,
+        missedRaces: this.paperStats.missedRaces,
         totalLiquidatableSeen: this.paperStats.totalLiquidatableSeen,
         honestPaperProfitUsd: this.paperStats.honestPaperProfitUsd,
       });
@@ -1167,6 +1198,7 @@ export class LiquidationExecutor {
       debtSymbol: params.debtSymbol,
       netProfitUsd: params.netProfitUsd,
       honestWins: this.paperStats.truePaperWins,
+      missedRaces: this.paperStats.missedRaces,
       totalLiquidatableSeen: this.paperStats.totalLiquidatableSeen,
       honestPaperProfitUsd: this.paperStats.honestPaperProfitUsd,
     });

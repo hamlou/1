@@ -311,13 +311,17 @@ export class TelegramNotifier {
     slotLag?: number;
     competitorTipUsd?: number;
     honestWins: number;
+    missedRaces: number;
     totalLiquidatableSeen: number;
     honestPaperProfitUsd: number;
   }): Promise<void> {
-    const winRatePct =
+    const contested = params.honestWins + params.missedRaces;
+    const seenWinRatePct =
       params.totalLiquidatableSeen > 0
         ? ((params.honestWins / params.totalLiquidatableSeen) * 100).toFixed(1)
         : "0.0";
+    const contestedWinRatePct =
+      contested > 0 ? ((params.honestWins / contested) * 100).toFixed(1) : "0.0";
     const headline = params.won
       ? `✅ HONEST WIN — ${params.protocol} (${params.collateralSymbol}/${params.debtSymbol})`
       : `❌ MISSED RACE (Late by ${params.slotLag ?? 0} slot${params.slotLag === 1 ? "" : "s"}) — ${params.protocol} (${params.collateralSymbol}/${params.debtSymbol})`;
@@ -327,10 +331,11 @@ export class TelegramNotifier {
       `Sim Net Profit: $${params.netProfitUsd.toFixed(4)}`,
     ];
     if (!params.won && (params.competitorTipUsd ?? 0) > 0) {
-      lines.push(`Competitor Tip Paid (Deducted): -$${(params.competitorTipUsd ?? 0).toFixed(4)}`);
+      lines.push(`Competitor Tip (calibration only): $${(params.competitorTipUsd ?? 0).toFixed(4)}`);
     }
     lines.push(
-      `Honest Wins: ${params.honestWins}/${params.totalLiquidatableSeen} (${winRatePct}%) | Honest Profit: $${params.honestPaperProfitUsd.toFixed(4)}`
+      `Win rate vs all seen: ${params.honestWins}/${params.totalLiquidatableSeen} (${seenWinRatePct}%)`,
+      `Win rate vs contested: ${params.honestWins}/${contested} (${contestedWinRatePct}%) | Honest Profit: $${params.honestPaperProfitUsd.toFixed(4)}`
     );
 
     await this.send(params.won ? "WIN" : "SIMULATION", headline, lines);
@@ -820,24 +825,31 @@ export class TelegramNotifier {
     paper: NonNullable<TelegramExecutorStatsSnapshot["paperStats"]>,
     title: string
   ): string {
-    const winRatePct =
+    const contested = paper.truePaperWins + paper.missedRaces;
+    const seenWinRatePct =
       paper.totalLiquidatableSeen > 0
         ? ((paper.truePaperWins / paper.totalLiquidatableSeen) * 100).toFixed(1)
         : "0.0";
+    const contestedWinRatePct =
+      contested > 0 ? ((paper.truePaperWins / contested) * 100).toFixed(1) : "0.0";
     const marketLines = Object.entries(paper.byMarket ?? {})
       .map(([market, m]) => {
-        const mWinRate =
+        const mContested = m.truePaperWins + m.missedRaces;
+        const mSeenRate =
           m.totalLiquidatableSeen > 0
             ? ((m.truePaperWins / m.totalLiquidatableSeen) * 100).toFixed(0)
             : "0";
-        return `  · ${escapeHtml(market)}: ${m.truePaperWins}/${m.totalLiquidatableSeen} (${mWinRate}%) | miss ${m.missedRaces} | $${m.honestPaperProfitUsd.toFixed(2)}`;
+        const mContestedRate =
+          mContested > 0 ? ((m.truePaperWins / mContested) * 100).toFixed(0) : "0";
+        return `  · ${escapeHtml(market)}: seen ${m.truePaperWins}/${m.totalLiquidatableSeen} (${mSeenRate}%) | contested ${m.truePaperWins}/${mContested} (${mContestedRate}%) | miss ${m.missedRaces} | $${m.honestPaperProfitUsd.toFixed(2)}`;
       })
       .join("\n");
 
     return (
       `\n\n<b>${title}</b>\n` +
       `• Liquidatable Seen: <b>${paper.totalLiquidatableSeen}</b> | Raw Passing Sims: <b>${paper.rawPassingSims}</b>\n` +
-      `• Honest Wins: <b>${paper.truePaperWins}/${paper.totalLiquidatableSeen}</b> (Win Rate: <b>${winRatePct}%</b>)\n` +
+      `• Win rate vs all seen: <b>${paper.truePaperWins}/${paper.totalLiquidatableSeen}</b> (${seenWinRatePct}%)\n` +
+      `• Win rate vs contested: <b>${paper.truePaperWins}/${contested}</b> (${contestedWinRatePct}%)\n` +
       `• Missed Races: <b>${paper.missedRaces}</b> | Avg Slot Lag: <code>${paper.avgSlotLag.toFixed(2)} slots</code>\n` +
       `• Skipped: <b>${paper.skippedOver1232Bytes}</b> (&gt;1232B) | <b>${paper.skippedUnprofitableOrReverted}</b> (unprof/rev)\n` +
       `• Honest Paper Profit: <b>$${paper.honestPaperProfitUsd.toFixed(4)}</b> (Virtual Bal: <b>$${paper.virtualCurrentBalanceUsd.toFixed(2)}</b>)\n` +
