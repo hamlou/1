@@ -430,7 +430,7 @@ export class RpcManager {
 
     if (rateLimited) {
       entry.status = entry.consecutive429s >= 5 ? "DOWN" : "DEGRADED";
-      if (entry.consecutive429s >= 3) {
+      if (entry.consecutive429s >= 5) {
         this.healthListener?.({
           serviceKey: `rpc:${entry.key === "other" ? entry.name : entry.key}`,
           serviceName: entry.name,
@@ -620,11 +620,11 @@ export class RpcManager {
   }
 
   /**
-   * Dedicated Helius simulation gate. Must succeed before any live broadcast.
+   * Dedicated Helius simulation gate returning both simulation result and context slot.
    */
-  public async simulateTransaction(
+  public async simulateTransactionWithSlot(
     tx: VersionedTransaction
-  ): Promise<SimulatedTransactionResponse> {
+  ): Promise<{ value: SimulatedTransactionResponse; slot: number }> {
     await this.heliusGate.acquire();
     try {
       const response = await this.heliusConnection.simulateTransaction(tx, {
@@ -633,11 +633,21 @@ export class RpcManager {
         commitment: "confirmed",
       });
       this.recordProviderSuccess(this.heliusUrl);
-      return response.value;
+      return { value: response.value, slot: response.context.slot };
     } catch (err) {
       this.recordProviderFailure(this.heliusUrl, err);
       throw err;
     }
+  }
+
+  /**
+   * Dedicated Helius simulation gate. Must succeed before any live broadcast.
+   */
+  public async simulateTransaction(
+    tx: VersionedTransaction
+  ): Promise<SimulatedTransactionResponse> {
+    const { value } = await this.simulateTransactionWithSlot(tx);
+    return value;
   }
 
   /**

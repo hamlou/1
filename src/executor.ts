@@ -107,6 +107,11 @@ export interface PaperModeStats {
   virtualStartingBalanceUsd: number;
   totalSimulatedOpportunities: number;
   passingSimulations: number;
+  rawPassingSims: number;
+  truePaperWins: number;
+  missedRaces: number;
+  avgSlotLag: number;
+  honestPaperProfitUsd: number;
   skippedOver1232Bytes: number;
   skippedUnprofitableOrReverted: number;
   grossSimulatedProfitUsd: number;
@@ -119,6 +124,11 @@ const DEFAULT_PAPER_STATS = (): PaperModeStats => ({
   virtualStartingBalanceUsd: 1.0,
   totalSimulatedOpportunities: 0,
   passingSimulations: 0,
+  rawPassingSims: 0,
+  truePaperWins: 0,
+  missedRaces: 0,
+  avgSlotLag: 0,
+  honestPaperProfitUsd: 0,
   skippedOver1232Bytes: 0,
   skippedUnprofitableOrReverted: 0,
   grossSimulatedProfitUsd: 0,
@@ -197,21 +207,28 @@ export class LiquidationExecutor {
     this.latestSolBalance = startingSolBalance;
     this.tipTracker = tipTracker ?? new CompetitorTipTracker(rpcManager);
     this.paperStats = this.loadPaperStats();
-    this.simulatedWins = this.paperStats.passingSimulations;
-    this.netSimulatedProfitUsd = this.paperStats.netPaperProfitUsd;
+    this.simulatedWins = this.paperStats.truePaperWins;
+    this.netSimulatedProfitUsd = this.paperStats.honestPaperProfitUsd;
   }
 
   private loadPaperStats(): PaperModeStats {
     try {
       fs.mkdirSync(path.dirname(this.paperStatsPath), { recursive: true });
       if (!fs.existsSync(this.paperStatsPath)) {
-        return DEFAULT_PAPER_STATS();
+        const fresh = DEFAULT_PAPER_STATS();
+        fs.writeFileSync(this.paperStatsPath, JSON.stringify(fresh, null, 2), "utf-8");
+        return fresh;
       }
       const raw = fs.readFileSync(this.paperStatsPath, "utf-8");
       const parsed = JSON.parse(raw) as Partial<PaperModeStats>;
+      const rawPassingSims =
+        typeof parsed.rawPassingSims === "number"
+          ? parsed.rawPassingSims
+          : (parsed.passingSimulations ?? 0);
       return {
         ...DEFAULT_PAPER_STATS(),
         ...parsed,
+        rawPassingSims,
         virtualStartingBalanceUsd:
           typeof parsed.virtualStartingBalanceUsd === "number" && parsed.virtualStartingBalanceUsd > 0
             ? parsed.virtualStartingBalanceUsd
@@ -566,9 +583,9 @@ export class LiquidationExecutor {
       paperStats: {
         ...this.paperStats,
         virtualCurrentBalanceUsd:
-          this.paperStats.virtualStartingBalanceUsd + this.paperStats.netPaperProfitUsd,
-        realisticLiveLowUsd: this.paperStats.netPaperProfitUsd * 0.25,
-        realisticLiveHighUsd: this.paperStats.netPaperProfitUsd * 0.4,
+          this.paperStats.virtualStartingBalanceUsd + this.paperStats.honestPaperProfitUsd,
+        realisticLiveLowUsd: this.paperStats.honestPaperProfitUsd * 0.25,
+        realisticLiveHighUsd: this.paperStats.honestPaperProfitUsd * 0.4,
       },
     };
   }
@@ -740,7 +757,8 @@ export class LiquidationExecutor {
         return true;
       }
 
-      const sim2 = await this.rpcManager.simulateTransaction(pass2.tx);
+      const sim2Res = await this.rpcManager.simulateTransactionWithSlot(pass2.tx);
+      const sim2 = sim2Res.value;
       if (sim2.err) {
         const logsTail = (sim2.logs ?? []).slice(-6).join(" | ");
         console.warn(
@@ -754,33 +772,35 @@ export class LiquidationExecutor {
       }
 
       if (this.config.dryRun) {
+        const readySlot = sim2Res.slot;
+        const detectedSlot =
+          candidate.protocol === "Kamino" ? Number(candidate.currentSlot) : readySlot;
+        const targetAccount =
+          candidate.protocol === "Kamino"
+            ? new PublicKey(candidate.obligation.obligationAddress)
+            : candidate.vaultStatePubkey;
+
         this.paperStats.passingSimulations += 1;
+        this.paperStats.rawPassingSims += 1;
         this.paperStats.grossSimulatedProfitUsd += netProfitAfterTipUsd + tipUsd;
         this.paperStats.virtualJitoTipsPaidUsd += tipUsd;
         this.paperStats.netPaperProfitUsd += netProfitAfterTipUsd;
-        this.simulatedWins = this.paperStats.passingSimulations;
-        this.netSimulatedProfitUsd = this.paperStats.netPaperProfitUsd;
         this.savePaperStats();
 
-        await this.notifier.notifySimulation({
+        console.log(
+          `[Executor] PAPER SIM PASSED #${this.paperStats.rawPassingSims} (${candidate.targetId}): +$${netProfitAfterTipUsd.toFixed(4)} net | detectedSlot=${detectedSlot} readySlot=${readySlot} CU=${tightCuLimit} | Verifying race in 4s...`
+        );
+
+        this.scheduleHonestPaperVerification({
           protocol: candidate.protocol,
           targetId: candidate.targetId,
+          targetAccount,
           collateralSymbol: candidate.collateralSymbol,
           debtSymbol: candidate.debtSymbol,
-          repayUsd: candidate.repayUsd,
-          expectedNetProfitUsd: netProfitAfterTipUsd,
-          unitsConsumed: tightCuLimit,
-          wouldBroadcast: true,
-          reason: `CU tuned ${rawUnitsConsumed} -> ${tightCuLimit} | virtual Jito tip ${pass2.tipLamports} lamports ($${tipUsd.toFixed(4)})`,
-          paperTotalNetUsd: this.paperStats.netPaperProfitUsd,
-          paperVirtualBalanceUsd:
-            this.paperStats.virtualStartingBalanceUsd + this.paperStats.netPaperProfitUsd,
-          paperPassingCount: this.paperStats.passingSimulations,
+          netProfitUsd: netProfitAfterTipUsd,
+          detectedSlot,
+          readySlot,
         });
-
-        console.log(
-          `[Executor] PAPER WIN #${this.paperStats.passingSimulations} (${candidate.targetId}): +$${netProfitAfterTipUsd.toFixed(4)} net | Paper Total: $${this.paperStats.netPaperProfitUsd.toFixed(4)} | CU=${tightCuLimit}`
-        );
         return true;
       }
 
@@ -846,6 +866,102 @@ export class LiquidationExecutor {
       await this.enforceKillSwitch(`error-recovery (${candidate.targetId})`);
       return true;
     }
+  }
+
+  /**
+   * Schedules a non-blocking 4-second (~10-slot) on-chain race check after a passing DRY_RUN
+   * simulation to determine whether a faster bot already liquidated the target.
+   */
+  private scheduleHonestPaperVerification(params: {
+    protocol: string;
+    targetId: string;
+    targetAccount: PublicKey;
+    collateralSymbol: string;
+    debtSymbol: string;
+    netProfitUsd: number;
+    detectedSlot: number;
+    readySlot: number;
+  }): void {
+    void this.verifyHonestPaperRace(params).catch((err) => {
+      console.warn(
+        `[PaperMode] Race check failed for ${params.targetId}:`,
+        err instanceof Error ? err.message : String(err)
+      );
+    });
+  }
+
+  private async verifyHonestPaperRace(params: {
+    protocol: string;
+    targetId: string;
+    targetAccount: PublicKey;
+    collateralSymbol: string;
+    debtSymbol: string;
+    netProfitUsd: number;
+    detectedSlot: number;
+    readySlot: number;
+  }): Promise<void> {
+    await new Promise((resolve) => setTimeout(resolve, 4_000));
+
+    const sigs = await this.rpcManager.withReadConnection("paperRaceCheck", (conn) =>
+      conn.getSignaturesForAddress(params.targetAccount, { limit: 8 }, "confirmed")
+    );
+
+    const minRelevantSlot = Math.max(0, params.detectedSlot - 2);
+    const relevantSigs = sigs
+      .filter((s) => s.err === null && s.slot >= minRelevantSlot)
+      .sort((a, b) => a.slot - b.slot);
+
+    const earliest = relevantSigs[0];
+    if (earliest && earliest.slot <= params.readySlot + 1) {
+      const winnerSlot = earliest.slot;
+      const slotLag = Math.max(0, params.readySlot - winnerSlot);
+      const prevMissed = this.paperStats.missedRaces;
+      this.paperStats.missedRaces = prevMissed + 1;
+      this.paperStats.avgSlotLag = Number(
+        (((this.paperStats.avgSlotLag * prevMissed) + slotLag) / this.paperStats.missedRaces).toFixed(2)
+      );
+      this.savePaperStats();
+
+      console.log(
+        `[Executor] PAPER MISSED RACE (${params.targetId}): winnerSlot=${winnerSlot} <= readySlot+1 (${params.readySlot + 1}), late by ${slotLag} slot(s).`
+      );
+
+      await this.notifier.notifyHonestPaperResult({
+        won: false,
+        protocol: params.protocol,
+        targetId: params.targetId,
+        collateralSymbol: params.collateralSymbol,
+        debtSymbol: params.debtSymbol,
+        netProfitUsd: params.netProfitUsd,
+        slotLag,
+        honestWins: this.paperStats.truePaperWins,
+        rawPassingSims: this.paperStats.rawPassingSims,
+        honestPaperProfitUsd: this.paperStats.honestPaperProfitUsd,
+      });
+      return;
+    }
+
+    this.paperStats.truePaperWins += 1;
+    this.paperStats.honestPaperProfitUsd += params.netProfitUsd;
+    this.simulatedWins = this.paperStats.truePaperWins;
+    this.netSimulatedProfitUsd = this.paperStats.honestPaperProfitUsd;
+    this.savePaperStats();
+
+    console.log(
+      `[Executor] PAPER HONEST WIN #${this.paperStats.truePaperWins} (${params.targetId}): +$${params.netProfitUsd.toFixed(4)} | Honest Total: $${this.paperStats.honestPaperProfitUsd.toFixed(4)}`
+    );
+
+    await this.notifier.notifyHonestPaperResult({
+      won: true,
+      protocol: params.protocol,
+      targetId: params.targetId,
+      collateralSymbol: params.collateralSymbol,
+      debtSymbol: params.debtSymbol,
+      netProfitUsd: params.netProfitUsd,
+      honestWins: this.paperStats.truePaperWins,
+      rawPassingSims: this.paperStats.rawPassingSims,
+      honestPaperProfitUsd: this.paperStats.honestPaperProfitUsd,
+    });
   }
 
   private async getMatchingJupiterLuts(ixs: TransactionInstruction[]): Promise<PublicKey[]> {

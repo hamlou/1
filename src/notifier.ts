@@ -183,6 +183,7 @@ export class TelegramNotifier {
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
 
   private readonly alertCooldowns = new Map<string, number>();
+  private readonly recoveryCooldowns = new Map<string, number>();
   private readonly activeOutages = new Map<string, string>();
   private lastManualProbe: TelegramManualProbeResult | null = null;
 
@@ -295,6 +296,33 @@ export class TelegramNotifier {
     ]);
   }
 
+  public async notifyHonestPaperResult(params: {
+    won: boolean;
+    protocol: string;
+    targetId: string;
+    collateralSymbol: string;
+    debtSymbol: string;
+    netProfitUsd: number;
+    slotLag?: number;
+    honestWins: number;
+    rawPassingSims: number;
+    honestPaperProfitUsd: number;
+  }): Promise<void> {
+    const winRatePct =
+      params.rawPassingSims > 0
+        ? ((params.honestWins / params.rawPassingSims) * 100).toFixed(1)
+        : "0.0";
+    const headline = params.won
+      ? `✅ HONEST WIN — ${params.protocol} (${params.collateralSymbol}/${params.debtSymbol})`
+      : `❌ MISSED RACE (Late by ${params.slotLag ?? 0} slot${params.slotLag === 1 ? "" : "s"}) — ${params.protocol} (${params.collateralSymbol}/${params.debtSymbol})`;
+
+    await this.send(params.won ? "WIN" : "SIMULATION", headline, [
+      `Target: ${shortTarget(params.targetId)}`,
+      `Sim Net Profit: $${params.netProfitUsd.toFixed(4)}`,
+      `Honest Wins: ${params.honestWins}/${params.rawPassingSims} (${winRatePct}%) | Honest Profit: $${params.honestPaperProfitUsd.toFixed(4)}`,
+    ]);
+  }
+
   public async notifyLiveWin(params: {
     protocol: string;
     targetId: string;
@@ -394,11 +422,15 @@ export class TelegramNotifier {
     if (event.kind === "recovered") {
       if (this.activeOutages.has(event.serviceKey)) {
         this.activeOutages.delete(event.serviceKey);
-        this.alertCooldowns.delete(event.serviceKey);
-        void this.send("WIN", `${event.serviceName} RECOVERED`, [
-          event.detail,
-          `Time: ${new Date().toISOString()}`,
-        ]);
+        const now = Date.now();
+        const lastRecovery = this.recoveryCooldowns.get(event.serviceKey) ?? 0;
+        if (now - lastRecovery >= HEALTH_ALERT_COOLDOWN_MS) {
+          this.recoveryCooldowns.set(event.serviceKey, now);
+          void this.send("WIN", `${event.serviceName} RECOVERED`, [
+            event.detail,
+            `Time: ${new Date().toISOString()}`,
+          ]);
+        }
       }
       return;
     }
@@ -771,13 +803,18 @@ export class TelegramNotifier {
     paper: NonNullable<TelegramExecutorStatsSnapshot["paperStats"]>,
     title: string
   ): string {
+    const winRatePct =
+      paper.rawPassingSims > 0
+        ? ((paper.truePaperWins / paper.rawPassingSims) * 100).toFixed(1)
+        : "0.0";
     return (
       `\n\n<b>${title}</b>\n` +
-      `• Opportunities: <b>${paper.totalSimulatedOpportunities}</b> | Passing: <b>${paper.passingSimulations}</b>\n` +
+      `• Opportunities: <b>${paper.totalSimulatedOpportunities}</b> | Raw Passing Sims: <b>${paper.rawPassingSims}</b>\n` +
+      `• Honest Wins: <b>${paper.truePaperWins}</b> (Win Rate: <b>${winRatePct}%</b>)\n` +
+      `• Missed Races: <b>${paper.missedRaces}</b> | Avg Slot Lag: <code>${paper.avgSlotLag.toFixed(2)} slots</code>\n` +
       `• Skipped: <b>${paper.skippedOver1232Bytes}</b> (&gt;1232B) | <b>${paper.skippedUnprofitableOrReverted}</b> (unprof/rev)\n` +
-      `• Gross Sim: <code>$${paper.grossSimulatedProfitUsd.toFixed(4)}</code> | Virtual Tips: <code>$${paper.virtualJitoTipsPaidUsd.toFixed(4)}</code>\n` +
-      `• Net Paper Profit: <b>$${paper.netPaperProfitUsd.toFixed(4)}</b> (Virtual Bal: <b>$${paper.virtualCurrentBalanceUsd.toFixed(2)}</b>)\n` +
-      `• Realistic Live Est. (25%–40%): <code>$${paper.realisticLiveLowUsd.toFixed(2)} – $${paper.realisticLiveHighUsd.toFixed(2)}</code>`
+      `• Honest Paper Profit: <b>$${paper.honestPaperProfitUsd.toFixed(4)}</b> (Virtual Bal: <b>$${paper.virtualCurrentBalanceUsd.toFixed(2)}</b>)\n` +
+      `• Raw Sim Gross: <code>$${paper.grossSimulatedProfitUsd.toFixed(4)}</code> | Virtual Tips: <code>$${paper.virtualJitoTipsPaidUsd.toFixed(4)}</code>`
     );
   }
 
