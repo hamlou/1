@@ -168,12 +168,82 @@ export class PositionScanner {
     this.hotWsDisconnectedSinceMs = Date.now();
     this.lastAccrualTickAtMs = Date.now();
     this.connectHotWs();
+    void this.logKaminoMarketsStartupTable().catch(() => {});
     if (!this.accrualTimer) {
       this.accrualTimer = setInterval(() => {
         void this.runAccrualSniperTick();
       }, ACCRUAL_SNIPER_INTERVAL_MS);
       console.log(
         `[AccrualSniper] 500ms in-memory interest-accrual loop active for ${ACCRUAL_WATCH_MIN_HF.toFixed(4)} <= HF <= ${ACCRUAL_WATCH_MAX_HF.toFixed(4)}.`
+      );
+    }
+  }
+
+  private async logKaminoMarketsStartupTable(): Promise<void> {
+    const res = await fetch(
+      "https://api.kamino.finance/v2/kamino-market?programId=KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD"
+    );
+    if (!res.ok) return;
+    const markets = (await res.json()) as Array<{
+      name?: string;
+      lendingMarket?: string;
+    }>;
+    if (!Array.isArray(markets) || markets.length === 0) return;
+
+    const scannedSet = new Set(this.config.kaminoMarketAddresses);
+    const rows: Array<{
+      scanned: boolean;
+      name: string;
+      address: string;
+      reserves: number;
+      borrowTvlUsd: number;
+    }> = [];
+
+    for (let i = 0; i < markets.length; i += 8) {
+      const batch = markets.slice(i, i + 8);
+      const settled = await Promise.all(
+        batch.map(async (m) => {
+          const addr = m.lendingMarket ?? "";
+          if (!addr) return null;
+          let borrowTvlUsd = 0;
+          let reserves = 0;
+          try {
+            const mr = await fetch(
+              `https://api.kamino.finance/kamino-market/${addr}/reserves/metrics`
+            );
+            if (mr.ok) {
+              const items = (await mr.json()) as Array<{ totalBorrowUsd?: string | number }>;
+              if (Array.isArray(items)) {
+                reserves = items.length;
+                for (const it of items) {
+                  const v = Number(it.totalBorrowUsd ?? 0);
+                  if (Number.isFinite(v)) borrowTvlUsd += v;
+                }
+              }
+            }
+          } catch {
+            // Keep 0 on transient HTTP failure
+          }
+          return {
+            scanned: scannedSet.has(addr),
+            name: (m.name ?? "Unknown").trim(),
+            address: addr,
+            reserves,
+            borrowTvlUsd,
+          };
+        })
+      );
+      for (const r of settled) {
+        if (r) rows.push(r);
+      }
+    }
+
+    rows.sort((a, b) => b.borrowTvlUsd - a.borrowTvlUsd);
+    console.log(`[Boot:KaminoMarkets] ${rows.length} market(s) via Kamino v2 API:`);
+    for (const r of rows) {
+      const tag = r.scanned ? "[SCANNED]" : "         ";
+      console.log(
+        `${tag} ${r.name} | ${r.address} | reserves=${r.reserves} | borrowTVL=$${Math.round(r.borrowTvlUsd).toLocaleString("en-US")}`
       );
     }
   }
