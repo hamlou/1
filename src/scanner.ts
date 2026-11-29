@@ -1,0 +1,1703 @@
+import { Client as JupiterLendApiClient } from "@jup-ag/lend/api";
+import {
+  getLiquidations,
+  getRatioAtTick,
+  getTickAtRatio,
+  getVaultsProgram,
+  INIT_TICK,
+  isDexVault,
+  readOraclePrice,
+} from "@jup-ag/lend/borrow";
+import {
+  cacheOrGetPythPrices,
+  DEFAULT_RECENT_SLOT_DURATION_MS,
+  getCurrentLedgerInstant,
+  KaminoMarket,
+  KaminoObligation,
+  KaminoReserve,
+  Obligation,
+  type AllOracleAccounts,
+  type LedgerInstant,
+  type PythPrices,
+} from "@kamino-finance/klend-sdk";
+import {
+  address,
+  type Address,
+  type Base58EncodedBytes,
+  type GetProgramAccountsDatasizeFilter,
+  type GetProgramAccountsMemcmpFilter,
+} from "@solana/kit";
+import { PublicKey } from "@solana/web3.js";
+import BN from "bn.js";
+import bs58 from "bs58";
+import { Decimal } from "decimal.js";
+import {
+  ALLOWED_TOKENS,
+  BotConfig,
+  getAllowedToken,
+  isAllowedTokenMint,
+  USDC_MINT,
+} from "./config.js";
+import { RpcManager } from "./rpc-manager.js";
+import {
+  JupiterLendCandidate,
+  KaminoCandidate,
+  LiquidationCandidate,
+  ScanSummary,
+} from "./types.js";
+
+const JUPITER_Q48 = new Decimal(2).pow(48);
+const JUPITER_ORACLE_SCALE = new Decimal(1e15);
+const KAMINO_DISCOVERY_INTERVAL_MS = 300_000; // Re-index all market obligations every 5 min
+const KAMINO_MARKET_REFRESH_INTERVAL_MS = 45_000; // Refresh Kamino reserve prices/rates every 45s
+const JUPITER_ORACLE_CACHE_MS = 30_000; // Refresh healthy vault oracles every 30s (3s if HF < 1.05)
+const JUPITER_PRICE_CACHE_TTL_MS = 60_000;
+const HOT_WATCHLIST_HF_THRESHOLD = 1.15;
+const HOT_EVAL_DEBOUNCE_MS = 300;
+const ACCRUAL_WATCH_MIN_HF = 1.0;
+const ACCRUAL_WATCH_MAX_HF = 1.0015;
+const ACCRUAL_SNIPER_INTERVAL_MS = 500;
+const SECONDS_PER_YEAR = 31_536_000;
+const NULL_PUBKEY = "11111111111111111111111111111111";
+
+interface CachedJupiterVaultMeta {
+  vaultId: number;
+  vaultType: number;
+  supplyToken: PublicKey;
+  borrowToken: PublicKey;
+  supplyDecimals: number;
+  borrowDecimals: number;
+  liquidationThreshold: number;
+  liquidationPenalty: number;
+  oracle: PublicKey;
+  lookupTable: PublicKey;
+  cachedOraclePriceLiquidate?: BN;
+  cachedOracleSources?: string[];
+  cachedOracleFetchedAt?: number;
+  lastObservedHf?: number;
+  lastExchangeRatio?: number;
+  lastExchangeRatioAt?: number;
+  observedNetDriftApr?: number;
+}
+
+interface AccrualWatchItem {
+  candidate: LiquidationCandidate;
+  baselineMs: number;
+  annualNetDriftRate: number;
+  lastTriggeredMs: number;
+}
+
+interface KaminoMarketState {
+  marketAddress: string;
+  market: KaminoMarket;
+  lastReloadMs: number;
+  lastDiscoveryMs: number;
+  lastScannedSlot?: number;
+  isDiscovering: boolean;
+  watchlistPubkeys: Set<Address>;
+}
+
+function chunks<T>(items: T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    out.push(items.slice(i, i + size));
+  }
+  return out;
+}
+
+export class PositionScanner {
+  private readonly config: BotConfig;
+  private readonly rpcManager: RpcManager;
+  private readonly jupApiClient: JupiterLendApiClient;
+
+  private jupVaultMetaCache = new Map<number, CachedJupiterVaultMeta>();
+  private jupVaultStatePubkeys = new Map<number, PublicKey>();
+  private jupVaultMetaLoadedAt = 0;
+  private jupLastConfigSlot = 0;
+  private jupLastStateSlot = 0;
+  private jupConfigDecodedCache = new Map<string, any>();
+  private jupMetaDecodedCache = new Map<string, any>();
+  private jupTokenPricesUsd = new Map<string, number>();
+  private jupPricesLoadedAt = 0;
+
+  private kaminoMarkets = new Map<string, KaminoMarketState>();
+  private kaminoDiscoveryInFlight = false;
+
+  // Hot Pyth/Oracle WebSocket state for PRE_STAGED (HF < 1.02) accounts
+  private hotWs: WebSocket | null = null;
+  private hotWsStopped = true;
+  private hotWsConnected = false;
+  private hotWsDisconnectedSinceMs = 0;
+  private hotWsReqId = 1;
+  private pendingSubRequests = new Map<number, string>(); // rpcReqId -> oraclePubkey
+  private subscribedOracles = new Map<string, number>(); // oraclePubkey -> subscriptionId
+  private subIdToOracle = new Map<number, string>(); // subscriptionId -> oraclePubkey
+  private preStagedByOracle = new Map<string, LiquidationCandidate[]>();
+  private hotEvalDebounce = new Map<string, number>();
+  private onHotLiquidationCb: ((candidate: LiquidationCandidate) => Promise<void>) | null = null;
+
+  // 500ms Interest-Accrual Sniper state for 1.0000 <= HF <= 1.0015 targets
+  private accrualWatchlist = new Map<string, AccrualWatchItem>();
+  private accrualTimer: ReturnType<typeof setInterval> | null = null;
+  private accrualTickBusy = false;
+  private lastAccrualTickAtMs = 0;
+
+  // Telemetry snapshots for Telegram Control App & Watchdog
+  private totalScans = 0;
+  private lastCompletedScanAtMs = 0;
+  private lastPreStaged: LiquidationCandidate[] = [];
+  private lastLiquidatable: LiquidationCandidate[] = [];
+
+  constructor(config: BotConfig, rpcManager: RpcManager) {
+    this.config = config;
+    this.rpcManager = rpcManager;
+    this.jupApiClient = new JupiterLendApiClient(
+      config.jupiterApiKey ? { apiKey: config.jupiterApiKey } : undefined
+    );
+  }
+
+  public startHotWatcher(
+    onHotLiquidation: (candidate: LiquidationCandidate) => Promise<void>
+  ): void {
+    this.onHotLiquidationCb = onHotLiquidation;
+    this.hotWsStopped = false;
+    this.hotWsDisconnectedSinceMs = Date.now();
+    this.lastAccrualTickAtMs = Date.now();
+    this.connectHotWs();
+    if (!this.accrualTimer) {
+      this.accrualTimer = setInterval(() => {
+        void this.runAccrualSniperTick();
+      }, ACCRUAL_SNIPER_INTERVAL_MS);
+      console.log(
+        `[AccrualSniper] 500ms in-memory interest-accrual loop active for ${ACCRUAL_WATCH_MIN_HF.toFixed(4)} <= HF <= ${ACCRUAL_WATCH_MAX_HF.toFixed(4)}.`
+      );
+    }
+  }
+
+  public stopHotWatcher(): void {
+    this.hotWsStopped = true;
+    this.hotWsConnected = false;
+    this.onHotLiquidationCb = null;
+    this.subscribedOracles.clear();
+    this.subIdToOracle.clear();
+    this.pendingSubRequests.clear();
+    if (this.accrualTimer) {
+      clearInterval(this.accrualTimer);
+      this.accrualTimer = null;
+    }
+    this.accrualWatchlist.clear();
+    if (this.hotWs) {
+      try {
+        this.hotWs.close();
+      } catch {
+        // Ignore close errors
+      }
+      this.hotWs = null;
+    }
+  }
+
+  private connectHotWs(): void {
+    if (this.hotWsStopped) return;
+    try {
+      const ws = new WebSocket(this.config.heliusWsUrl);
+      this.hotWs = ws;
+
+      ws.addEventListener("open", () => {
+        this.hotWsConnected = true;
+        this.hotWsDisconnectedSinceMs = 0;
+        console.log("[HotWS] Connected to Helius WebSocket for PRE_STAGED oracle triggers.");
+        // Re-subscribe any currently tracked PRE_STAGED oracles after reconnect
+        const desiredOracles = Array.from(this.preStagedByOracle.keys());
+        for (const oraclePk of desiredOracles) {
+          this.sendAccountSubscribe(oraclePk);
+        }
+      });
+
+      ws.addEventListener("message", (event) => {
+        this.handleHotWsMessage(typeof event.data === "string" ? event.data : String(event.data));
+      });
+
+      ws.addEventListener("close", () => {
+        this.hotWsConnected = false;
+        if (this.hotWsDisconnectedSinceMs === 0) {
+          this.hotWsDisconnectedSinceMs = Date.now();
+        }
+        this.hotWs = null;
+        this.subscribedOracles.clear();
+        this.subIdToOracle.clear();
+        this.pendingSubRequests.clear();
+        if (!this.hotWsStopped) {
+          setTimeout(() => this.connectHotWs(), 4000);
+        }
+      });
+
+      ws.addEventListener("error", () => {
+        // Close event handles reconnect
+      });
+    } catch {
+      if (!this.hotWsStopped) {
+        setTimeout(() => this.connectHotWs(), 4000);
+      }
+    }
+  }
+
+  private sendAccountSubscribe(oraclePubkey: string): void {
+    if (!this.hotWs || !this.hotWsConnected) return;
+    if (this.subscribedOracles.has(oraclePubkey)) return;
+    for (const pendingPk of this.pendingSubRequests.values()) {
+      if (pendingPk === oraclePubkey) return;
+    }
+
+    const id = this.hotWsReqId++;
+    this.pendingSubRequests.set(id, oraclePubkey);
+    this.hotWs.send(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id,
+        method: "accountSubscribe",
+        params: [
+          oraclePubkey,
+          {
+            encoding: "base64",
+            commitment: "processed",
+          },
+        ],
+      })
+    );
+  }
+
+  private sendAccountUnsubscribe(oraclePubkey: string): void {
+    if (!this.hotWs || !this.hotWsConnected) return;
+    const subId = this.subscribedOracles.get(oraclePubkey);
+    if (subId === undefined) return;
+
+    this.subscribedOracles.delete(oraclePubkey);
+    this.subIdToOracle.delete(subId);
+    const id = this.hotWsReqId++;
+    this.hotWs.send(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id,
+        method: "accountUnsubscribe",
+        params: [subId],
+      })
+    );
+  }
+
+  private syncHotOracleSubscriptions(preStaged: LiquidationCandidate[]): void {
+    const nextMap = new Map<string, LiquidationCandidate[]>();
+
+    for (const candidate of preStaged) {
+      const oracles = this.extractOraclePubkeysForCandidate(candidate);
+      for (const oraclePk of oracles) {
+        const list = nextMap.get(oraclePk) ?? [];
+        list.push(candidate);
+        nextMap.set(oraclePk, list);
+      }
+    }
+
+    this.preStagedByOracle = nextMap;
+    if (!this.hotWsConnected) return;
+
+    for (const existingOracle of Array.from(this.subscribedOracles.keys())) {
+      if (!nextMap.has(existingOracle)) {
+        this.sendAccountUnsubscribe(existingOracle);
+      }
+    }
+
+    for (const desiredOracle of nextMap.keys()) {
+      if (!this.subscribedOracles.has(desiredOracle)) {
+        this.sendAccountSubscribe(desiredOracle);
+      }
+    }
+  }
+
+  private extractOraclePubkeysForCandidate(candidate: LiquidationCandidate): string[] {
+    const keys = new Set<string>();
+
+    if (candidate.protocol === "JupiterLend") {
+      const meta = this.jupVaultMetaCache.get(candidate.jupiterVaultId);
+      if (meta?.cachedOracleSources && meta.cachedOracleSources.length > 0) {
+        for (const src of meta.cachedOracleSources) {
+          if (src !== NULL_PUBKEY) keys.add(src);
+        }
+      } else if (meta) {
+        keys.add(meta.oracle.toBase58());
+      }
+      return Array.from(keys);
+    }
+
+    // Kamino: collect Pyth, Switchboard, and Scope oracle pubkeys for both collateral & debt reserves
+    const reserves = [
+      candidate.kaminoMarket.getReserveByAddress(candidate.repayReserveAddress),
+      candidate.kaminoMarket.getReserveByAddress(candidate.withdrawReserveAddress),
+    ];
+    for (const reserve of reserves) {
+      if (!reserve) continue;
+      const ti = reserve.state.config.tokenInfo;
+      const pythPk = ti.pythConfiguration.price.toString();
+      const sbPk = ti.switchboardConfiguration.priceAggregator.toString();
+      const scopePk = ti.scopeConfiguration.priceFeed.toString();
+      if (pythPk !== NULL_PUBKEY) keys.add(pythPk);
+      if (sbPk !== NULL_PUBKEY) keys.add(sbPk);
+      if (scopePk !== NULL_PUBKEY) keys.add(scopePk);
+    }
+
+    return Array.from(keys);
+  }
+
+  private handleHotWsMessage(raw: string): void {
+    let msg: {
+      id?: number;
+      result?: number | boolean;
+      method?: string;
+      params?: {
+        subscription?: number;
+        result?: {
+          value?: {
+            owner?: string;
+            data?: [string, string];
+          };
+        };
+      };
+    };
+    try {
+      msg = JSON.parse(raw);
+    } catch {
+      return;
+    }
+
+    // Subscription ACK
+    if (typeof msg.id === "number" && this.pendingSubRequests.has(msg.id)) {
+      const oraclePk = this.pendingSubRequests.get(msg.id)!;
+      this.pendingSubRequests.delete(msg.id);
+      if (typeof msg.result === "number") {
+        this.subscribedOracles.set(oraclePk, msg.result);
+        this.subIdToOracle.set(msg.result, oraclePk);
+      }
+      return;
+    }
+
+    if (msg.method !== "accountNotification" || !msg.params?.subscription) {
+      return;
+    }
+
+    const oraclePk = this.subIdToOracle.get(msg.params.subscription);
+    if (!oraclePk) return;
+
+    const affected = this.preStagedByOracle.get(oraclePk);
+    if (!affected || affected.length === 0) return;
+
+    // Decode Pyth V2 spot price in-memory ONLY when owned by Pyth Receiver program
+    const dataTuple = msg.params.result?.value?.data;
+    const ownerPk = msg.params.result?.value?.owner ?? "";
+    let decodedPythPrice: number | null = null;
+    if (
+      ownerPk === "rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ" &&
+      dataTuple &&
+      Array.isArray(dataTuple) &&
+      typeof dataTuple[0] === "string"
+    ) {
+      try {
+        const oracleAddr = address(oraclePk);
+        const fakeMap = new Map([
+          [
+            oracleAddr,
+            {
+              data: dataTuple as [string, "base64"],
+              executable: false,
+              lamports: 0n,
+              programAddress: address(msg.params.result?.value?.owner ?? NULL_PUBKEY),
+              space: 0n,
+              address: oracleAddr,
+            },
+          ],
+        ]) as unknown as AllOracleAccounts;
+        const parsed = cacheOrGetPythPrices(oracleAddr, new Map<Address, PythPrices>(), fakeMap);
+        if (parsed?.spot?.valid && parsed.spot.price.gt(0)) {
+          decodedPythPrice = parsed.spot.price.toNumber();
+        }
+      } catch {
+        // Non-Pyth oracle (e.g. Scope/Switchboard); still re-evaluate affected PRE_STAGED targets
+      }
+    }
+
+    void this.triggerHotReevaluation(oraclePk, decodedPythPrice, affected);
+  }
+
+  private async triggerHotReevaluation(
+    oraclePk: string,
+    decodedPythPrice: number | null,
+    affected: LiquidationCandidate[]
+  ): Promise<void> {
+    if (!this.onHotLiquidationCb) return;
+    const now = Date.now();
+
+    for (const staged of affected) {
+      const lastEval = this.hotEvalDebounce.get(staged.targetId) ?? 0;
+      if (now - lastEval < HOT_EVAL_DEBOUNCE_MS) continue;
+      this.hotEvalDebounce.set(staged.targetId, now);
+
+      try {
+        const ready = await this.reevaluatePreStagedCandidate(staged);
+        if (ready) {
+          console.log(
+            `[HotWS] Instant trigger on ${oraclePk.slice(0, 8)}...${
+              decodedPythPrice !== null ? ` (Pyth=$${decodedPythPrice.toFixed(4)})` : ""
+            } -> ${ready.targetId} crossed HF=${ready.healthFactor.toFixed(4)} < ${this.config.liquidatableHf}`
+          );
+          await this.onHotLiquidationCb(ready);
+        }
+      } catch (err) {
+        console.warn(
+          `[HotWS] Re-evaluation failed for ${staged.targetId}:`,
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    }
+  }
+
+  private async reevaluatePreStagedCandidate(
+    staged: LiquidationCandidate
+  ): Promise<LiquidationCandidate | null> {
+    if (staged.protocol === "JupiterLend") {
+      const meta = this.jupVaultMetaCache.get(staged.jupiterVaultId);
+      if (!meta) return null;
+
+      const oracleData = await this.rpcManager
+        .withReadConnection(`hotJupOracle-${meta.vaultId}`, (connection) =>
+          readOraclePrice({
+            connection,
+            signer: this.config.wallet.publicKey,
+            oracle: meta.oracle,
+          })
+        )
+        .catch(() => null);
+      if (!oracleData) return null;
+
+      meta.cachedOraclePriceLiquidate = oracleData.oraclePriceLiquidate;
+      meta.cachedOracleSources = oracleData.oracleSources.map((s) => s.source.toBase58());
+      meta.cachedOracleFetchedAt = Date.now();
+
+      const liquidationRatio = new Decimal(oracleData.oraclePriceLiquidate.toString())
+        .mul(JUPITER_Q48)
+        .div(JUPITER_ORACLE_SCALE);
+      const liquidationThresholdRatio = liquidationRatio
+        .mul(meta.liquidationThreshold)
+        .div(1000);
+      const liquidationTick = getTickAtRatio(
+        new BN(liquidationThresholdRatio.floor().toFixed(0))
+      );
+      const topmostRatio = new Decimal(getRatioAtTick(staged.topTick).toString());
+      if (topmostRatio.lte(0)) return null;
+
+      const hf = liquidationThresholdRatio.div(topmostRatio).toNumber();
+      if (hf >= this.config.liquidatableHf && staged.topTick < liquidationTick) {
+        return null;
+      }
+
+      const simLiquidations = await this.rpcManager
+        .withReadConnection(`hotJupSimLiq-${meta.vaultId}`, (connection) =>
+          getLiquidations({
+            vaultId: meta.vaultId,
+            connection,
+            signer: this.config.wallet.publicKey,
+            market: this.config.jupiterLendMarket,
+          })
+        )
+        .catch(() => []);
+
+      if (simLiquidations.length === 0) return null;
+
+      const supplyInfo = getAllowedToken(meta.supplyToken.toBase58())!;
+      const borrowInfo = getAllowedToken(meta.borrowToken.toBase58())!;
+      const debtPriceUsd = this.estimateTokenUsdPrice(borrowInfo.mint, borrowInfo.isStableUsd);
+      const colPriceUsd = this.estimateTokenUsdPrice(supplyInfo.mint, supplyInfo.isStableUsd);
+      if (debtPriceUsd <= 0) return null;
+
+      let totalAmtIn = 0n;
+      let totalAmtOut = 0n;
+      for (const item of simLiquidations) {
+        totalAmtIn += BigInt(item.amtIn);
+        totalAmtOut += BigInt(item.amtOut);
+      }
+      if (totalAmtIn === 0n || totalAmtOut === 0n) return null;
+
+      const totalRepayUsd = (Number(totalAmtIn) / 10 ** meta.borrowDecimals) * debtPriceUsd;
+      if (totalRepayUsd < this.config.minDebtUsd) return null;
+
+      let repayAmountRaw = totalAmtIn;
+      let expectedCollateralRaw = totalAmtOut;
+      let repayUsd = totalRepayUsd;
+      if (totalRepayUsd > this.config.maxDebtUsd) {
+        const scale = this.config.maxDebtUsd / totalRepayUsd;
+        repayAmountRaw = BigInt(Math.floor(Number(totalAmtIn) * scale));
+        expectedCollateralRaw = BigInt(Math.floor(Number(totalAmtOut) * scale));
+        repayUsd = this.config.maxDebtUsd;
+      }
+
+      const bonusPct = meta.liquidationPenalty / 10;
+      const expectedCollateralUsd =
+        colPriceUsd > 0
+          ? (Number(expectedCollateralRaw) / 10 ** meta.supplyDecimals) * colPriceUsd
+          : repayUsd * (1 + bonusPct / 100);
+
+      return {
+        ...staged,
+        status: "LIQUIDATABLE",
+        healthFactor: hf,
+        repayAmountRaw,
+        repayUsd,
+        expectedCollateralRaw,
+        expectedCollateralUsd,
+        liquidationTick,
+        detectedAtMs: Date.now(),
+      };
+    }
+
+    // Kamino PRE_STAGED hot re-evaluation: reload market reserve prices + obligation
+    const state = this.kaminoMarkets.get(staged.kaminoMarketAddress);
+    if (!state) return null;
+
+    const instant = await this.rpcManager.withReadKitRpc("hotKaminoInstant", async (rpc) => {
+      await state.market.reload();
+      state.lastReloadMs = Date.now();
+      return getCurrentLedgerInstant(rpc, "confirmed");
+    });
+
+    const hydrated = await this.fetchAndHydrateObligations(
+      state.market,
+      [staged.obligation.obligationAddress],
+      instant
+    );
+    if (hydrated.length === 0) return null;
+
+    const updated = this.evaluateKaminoObligation(state, hydrated[0], instant);
+    return updated && updated.status === "LIQUIDATABLE" ? updated : null;
+  }
+
+  public async scanAll(): Promise<ScanSummary> {
+    const startMs = Date.now();
+    const preStaged: LiquidationCandidate[] = [];
+    const liquidatable: LiquidationCandidate[] = [];
+
+    let jupiterVaultsScanned = 0;
+    let kaminoObligationsTracked = 0;
+    let lowestJupiterHf: number | null = null;
+    let lowestKaminoHf: number | null = null;
+
+    const tasks: Promise<void>[] = [];
+
+    if (this.config.enableJupiterLend) {
+      tasks.push(
+        this.scanJupiterLend()
+          .then((res) => {
+            jupiterVaultsScanned = res.vaultsScanned;
+            lowestJupiterHf = res.lowestHf;
+            preStaged.push(...res.preStaged);
+            liquidatable.push(...res.liquidatable);
+          })
+          .catch((err) => {
+            console.warn(
+              "[Scanner:JupiterLend] Scan error:",
+              err instanceof Error ? err.message : String(err)
+            );
+          })
+      );
+    }
+
+    if (this.config.enableKamino) {
+      tasks.push(
+        this.scanKamino()
+          .then((res) => {
+            kaminoObligationsTracked = res.obligationsTracked;
+            lowestKaminoHf = res.lowestHf;
+            preStaged.push(...res.preStaged);
+            liquidatable.push(...res.liquidatable);
+          })
+          .catch((err) => {
+            console.warn(
+              "[Scanner:Kamino] Scan error:",
+              err instanceof Error ? err.message : String(err)
+            );
+          })
+      );
+    }
+
+    await Promise.all(tasks);
+
+    // Sort liquidatable opportunities: USDC debt first, then highest expected USD bonus
+    liquidatable.sort((a, b) => {
+      const aUsdc = a.debtMint === USDC_MINT.toBase58() ? 1 : 0;
+      const bUsdc = b.debtMint === USDC_MINT.toBase58() ? 1 : 0;
+      if (aUsdc !== bUsdc) return bUsdc - aUsdc;
+      return b.expectedCollateralUsd - b.repayUsd - (a.expectedCollateralUsd - a.repayUsd);
+    });
+
+    // Sync Helius WebSocket subscriptions for PRE_STAGED (HF < 1.02) accounts
+    // and populate the 500ms Ultra-Hot Accrual Watchlist (1.0000 <= HF <= 1.0015)
+    this.syncHotOracleSubscriptions(preStaged);
+    this.syncAccrualWatchlist(preStaged);
+
+    this.totalScans += 1;
+    this.lastCompletedScanAtMs = Date.now();
+    this.lastPreStaged = [...preStaged].sort((a, b) => a.healthFactor - b.healthFactor);
+    this.lastLiquidatable = [...liquidatable].sort((a, b) => a.healthFactor - b.healthFactor);
+
+    return {
+      jupiterVaultsScanned,
+      kaminoObligationsTracked,
+      lowestJupiterHf,
+      lowestKaminoHf,
+      preStaged,
+      liquidatable,
+      durationMs: Date.now() - startMs,
+    };
+  }
+
+  public getSystemHealthSnapshot() {
+    const now = Date.now();
+    return {
+      hotPythWsConnected: this.hotWsConnected,
+      hotPythWsDisconnectedForMs:
+        this.hotWsConnected || this.hotWsStopped || this.hotWsDisconnectedSinceMs === 0
+          ? 0
+          : Math.max(0, now - this.hotWsDisconnectedSinceMs),
+      subscribedOracleCount: this.subscribedOracles.size,
+      accrualSniperActive: this.accrualTimer !== null && !this.hotWsStopped,
+      accrualSniperAgeMs: this.lastAccrualTickAtMs > 0 ? Math.max(0, now - this.lastAccrualTickAtMs) : 0,
+      accrualWatchlistCount: this.accrualWatchlist.size,
+      lastScanAtMs: this.lastCompletedScanAtMs,
+      totalScans: this.totalScans,
+      kaminoMarketsLoaded: this.kaminoMarkets.size,
+      kaminoMarketsTotal: this.config.kaminoMarketAddresses.length,
+    };
+  }
+
+  public getActiveTargetsSnapshot() {
+    const now = Date.now();
+    const topPreStaged = this.lastPreStaged.slice(0, 5).map((c) => ({
+      protocol: c.protocol,
+      marketLabel: c.protocol === "Kamino" ? c.kaminoMarket.getName() : `Vault #${c.jupiterVaultId}`,
+      targetId: c.targetId,
+      hf: c.healthFactor,
+      debtUsd: c.repayUsd,
+      collateralSymbol: c.collateralSymbol,
+      debtSymbol: c.debtSymbol,
+    }));
+
+    const topAccrual = Array.from(this.accrualWatchlist.values())
+      .map((item) => {
+        const elapsedSec = Math.max(0, (now - item.baselineMs) / 1000);
+        const accrualFactor = 1 + item.annualNetDriftRate * (elapsedSec / SECONDS_PER_YEAR);
+        const projectedHf = item.candidate.healthFactor / accrualFactor;
+        const c = item.candidate;
+        return {
+          protocol: c.protocol,
+          marketLabel: c.protocol === "Kamino" ? c.kaminoMarket.getName() : `Vault #${c.jupiterVaultId}`,
+          targetId: c.targetId,
+          hf: c.healthFactor,
+          projectedHf,
+          debtUsd: c.repayUsd,
+          collateralSymbol: c.collateralSymbol,
+          debtSymbol: c.debtSymbol,
+        };
+      })
+      .sort((a, b) => a.projectedHf - b.projectedHf)
+      .slice(0, 5);
+
+    return {
+      preStagedCount: this.lastPreStaged.length,
+      liquidatableCount: this.lastLiquidatable.length,
+      accrualWatchlistCount: this.accrualWatchlist.size,
+      topPreStaged,
+      topAccrual,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Jupiter Lend Scanner
+  // ---------------------------------------------------------------------------
+
+  private async refreshJupiterPricesAndMeta(): Promise<void> {
+    const now = Date.now();
+
+    if (now - this.jupPricesLoadedAt > JUPITER_PRICE_CACHE_TTL_MS) {
+      if (this.config.jupiterApiKey) {
+        try {
+          const vaults = await this.jupApiClient.borrow.getVaults();
+          for (const v of vaults) {
+            if (v.supplyToken?.address && v.supplyToken?.price) {
+              const p = Number(v.supplyToken.price);
+              if (Number.isFinite(p) && p > 0) {
+                this.jupTokenPricesUsd.set(v.supplyToken.address, p);
+              }
+            }
+            if (v.borrowToken?.address && v.borrowToken?.price) {
+              const p = Number(v.borrowToken.price);
+              if (Number.isFinite(p) && p > 0) {
+                this.jupTokenPricesUsd.set(v.borrowToken.address, p);
+              }
+            }
+          }
+          this.jupPricesLoadedAt = now;
+        } catch (err) {
+          console.warn(
+            "[Scanner:JupiterLend] API price cache skipped (using on-chain/swap quotes):",
+            err instanceof Error ? err.message : String(err)
+          );
+        }
+      } else {
+        await this.refreshAllowlistPricesFromJupiterQuote();
+        this.jupPricesLoadedAt = now;
+      }
+    }
+
+    if (now - this.jupVaultMetaLoadedAt < 120_000 && this.jupVaultMetaCache.size > 0) {
+      return;
+    }
+
+    const program = getVaultsProgram({
+      connection: this.rpcManager.getExecutionConnection(),
+      signer: this.config.wallet.publicKey,
+      market: this.config.jupiterLendMarket,
+    });
+    const programIdStr = program.programId.toBase58();
+
+    const [cfgRes, metaRes, stateRes] = await Promise.all([
+      this.rpcManager.getProgramAccountsV2({
+        programId: programIdStr,
+        filters: [{ dataSize: program.account.vaultConfig.size }],
+        changedSinceSlot: this.jupLastConfigSlot > 0 ? this.jupLastConfigSlot : undefined,
+        limit: 2500,
+      }),
+      this.rpcManager.getProgramAccountsV2({
+        programId: programIdStr,
+        filters: [{ dataSize: program.account.vaultMetadata.size }],
+        changedSinceSlot: this.jupLastConfigSlot > 0 ? this.jupLastConfigSlot : undefined,
+        limit: 2500,
+      }),
+      this.rpcManager.getProgramAccountsV2({
+        programId: programIdStr,
+        filters: [{ dataSize: program.account.vaultState.size }],
+        changedSinceSlot: this.jupLastStateSlot > 0 ? this.jupLastStateSlot : undefined,
+        limit: 2500,
+      }),
+    ]);
+
+    for (const item of cfgRes.accounts) {
+      try {
+        const decoded = program.coder.accounts.decode(
+          "vaultConfig",
+          Buffer.from(item.dataBase64, "base64")
+        );
+        this.jupConfigDecodedCache.set(item.pubkey, decoded);
+      } catch {
+        // Ignore non-matching accounts sharing dataSize
+      }
+    }
+
+    for (const item of metaRes.accounts) {
+      try {
+        const decoded = program.coder.accounts.decode(
+          "vaultMetadata",
+          Buffer.from(item.dataBase64, "base64")
+        );
+        this.jupMetaDecodedCache.set(item.pubkey, decoded);
+      } catch {
+        // Ignore non-matching accounts sharing dataSize
+      }
+    }
+
+    this.jupLastConfigSlot = Math.max(this.jupLastConfigSlot, cfgRes.slot, metaRes.slot);
+    this.jupLastStateSlot = Math.max(this.jupLastStateSlot, stateRes.slot);
+
+    const metaByVaultId = new Map<number, any>();
+    for (const m of this.jupMetaDecodedCache.values()) {
+      metaByVaultId.set(m.vaultId, m);
+    }
+
+    const nextCache = new Map<number, CachedJupiterVaultMeta>();
+    for (const acc of this.jupConfigDecodedCache.values()) {
+      const supplyMintStr = acc.supplyToken.toBase58();
+      const borrowMintStr = acc.borrowToken.toBase58();
+
+      // ATA Rent Protection + T1 check (skip DEX smart vaults & non-allowlisted meme tokens)
+      if (isDexVault(acc.vaultType)) continue;
+      if (!isAllowedTokenMint(supplyMintStr) || !isAllowedTokenMint(borrowMintStr)) continue;
+
+      const meta = metaByVaultId.get(acc.vaultId);
+      const supplyTokenInfo = getAllowedToken(supplyMintStr)!;
+      const borrowTokenInfo = getAllowedToken(borrowMintStr)!;
+
+      nextCache.set(acc.vaultId, {
+        vaultId: acc.vaultId,
+        vaultType: acc.vaultType,
+        supplyToken: acc.supplyToken,
+        borrowToken: acc.borrowToken,
+        supplyDecimals: meta?.supplyMintDecimals ?? supplyTokenInfo.decimals,
+        borrowDecimals: meta?.borrowMintDecimals ?? borrowTokenInfo.decimals,
+        liquidationThreshold: acc.liquidationThreshold,
+        liquidationPenalty: acc.liquidationPenalty,
+        oracle: acc.oracle,
+        lookupTable: meta?.lookupTable ?? PublicKey.default,
+      });
+    }
+
+    for (const item of stateRes.accounts) {
+      try {
+        const decoded = program.coder.accounts.decode(
+          "vaultState",
+          Buffer.from(item.dataBase64, "base64")
+        ) as { vaultId: number };
+        if (nextCache.has(decoded.vaultId)) {
+          this.jupVaultStatePubkeys.set(decoded.vaultId, new PublicKey(item.pubkey));
+        }
+      } catch {
+        // Ignore non-matching accounts sharing dataSize
+      }
+    }
+
+    this.jupVaultMetaCache = nextCache;
+    this.jupVaultMetaLoadedAt = now;
+  }
+
+  private async scanJupiterLend(): Promise<{
+    vaultsScanned: number;
+    lowestHf: number | null;
+    preStaged: JupiterLendCandidate[];
+    liquidatable: JupiterLendCandidate[];
+  }> {
+    await this.refreshJupiterPricesAndMeta();
+    if (this.jupVaultMetaCache.size === 0 || this.jupVaultStatePubkeys.size === 0) {
+      return { vaultsScanned: 0, lowestHf: null, preStaged: [], liquidatable: [] };
+    }
+
+    const program = getVaultsProgram({
+      connection: this.rpcManager.getExecutionConnection(),
+      signer: this.config.wallet.publicKey,
+      market: this.config.jupiterLendMarket,
+    });
+    const statePubkeys = Array.from(this.jupVaultStatePubkeys.values());
+    const accountInfos = await this.rpcManager.withReadConnection(
+      "jupLoadVaultStatesBatch",
+      (connection) => connection.getMultipleAccountsInfo(statePubkeys, "confirmed")
+    );
+
+    const states: Array<{ publicKey: PublicKey; account: any }> = [];
+    accountInfos.forEach((info, idx) => {
+      if (!info) return;
+      try {
+        const decoded = program.coder.accounts.decode("vaultState", info.data);
+        states.push({ publicKey: statePubkeys[idx], account: decoded });
+      } catch {
+        // Skip invalid account
+      }
+    });
+
+    const preStaged: JupiterLendCandidate[] = [];
+    const liquidatable: JupiterLendCandidate[] = [];
+    let vaultsScanned = 0;
+    let lowestHf: number | null = null;
+    const now = Date.now();
+
+    for (const s of states) {
+      const state = s.account;
+      const meta = this.jupVaultMetaCache.get(state.vaultId);
+      if (!meta) continue;
+      vaultsScanned += 1;
+
+      if (state.topmostTick === INIT_TICK || state.totalBorrow.isZero()) {
+        continue;
+      }
+
+      // Track live borrow/supply exchange price drift rate for the 500ms accrual sniper
+      const supplyEx = Number(state.vaultSupplyExchangePrice.toString());
+      const borrowEx = Number(state.vaultBorrowExchangePrice.toString());
+      if (supplyEx > 0 && borrowEx > 0) {
+        const currentRatio = borrowEx / supplyEx;
+        if (meta.lastExchangeRatio && meta.lastExchangeRatioAt && now > meta.lastExchangeRatioAt) {
+          const dtYears = (now - meta.lastExchangeRatioAt) / 1000 / SECONDS_PER_YEAR;
+          if (dtYears > 0) {
+            const relDrift = (currentRatio - meta.lastExchangeRatio) / meta.lastExchangeRatio / dtYears;
+            if (Number.isFinite(relDrift) && relDrift > 0) {
+              meta.observedNetDriftApr = Math.min(2.0, Math.max(0.02, relDrift));
+            }
+          }
+        }
+        meta.lastExchangeRatio = currentRatio;
+        meta.lastExchangeRatioAt = now;
+      }
+
+      const isHotVault = (meta.lastObservedHf ?? 99) < 1.05;
+      const cacheFresh =
+        meta.cachedOraclePriceLiquidate !== undefined &&
+        meta.cachedOracleFetchedAt !== undefined &&
+        now - meta.cachedOracleFetchedAt < JUPITER_ORACLE_CACHE_MS;
+
+      let oraclePriceLiquidate = meta.cachedOraclePriceLiquidate;
+      if (!cacheFresh || isHotVault) {
+        const oracleData = await this.rpcManager
+          .withReadConnection(`jupOracle-${meta.vaultId}`, (connection) =>
+            readOraclePrice({
+              connection,
+              signer: this.config.wallet.publicKey,
+              oracle: meta.oracle,
+            })
+          )
+          .catch(() => null);
+        if (oracleData) {
+          oraclePriceLiquidate = oracleData.oraclePriceLiquidate;
+          meta.cachedOraclePriceLiquidate = oraclePriceLiquidate;
+          meta.cachedOracleSources = oracleData.oracleSources.map((s) => s.source.toBase58());
+          meta.cachedOracleFetchedAt = now;
+        }
+      }
+
+      if (!oraclePriceLiquidate) continue;
+
+      const liquidationRatio = new Decimal(oraclePriceLiquidate.toString())
+        .mul(JUPITER_Q48)
+        .div(JUPITER_ORACLE_SCALE);
+      const liquidationThresholdRatio = liquidationRatio
+        .mul(meta.liquidationThreshold)
+        .div(1000);
+      if (liquidationThresholdRatio.lte(0)) continue;
+
+      const liquidationTick = getTickAtRatio(
+        new BN(liquidationThresholdRatio.floor().toFixed(0))
+      );
+      const topmostRatio = new Decimal(getRatioAtTick(state.topmostTick).toString());
+      if (topmostRatio.lte(0)) continue;
+
+      // Jupiter tick ratio = debt / collateral (higher tick = higher LTV = unhealthier).
+      // Health factor = liquidationThresholdRatio / topmostRatio.
+      const healthFactor = liquidationThresholdRatio.div(topmostRatio).toNumber();
+      meta.lastObservedHf = healthFactor;
+      if (lowestHf === null || healthFactor < lowestHf) {
+        lowestHf = healthFactor;
+      }
+      if (healthFactor >= this.config.nearLiquidationHf) {
+        continue;
+      }
+
+      const supplyInfo = getAllowedToken(meta.supplyToken.toBase58())!;
+      const borrowInfo = getAllowedToken(meta.borrowToken.toBase58())!;
+      const bonusPct = meta.liquidationPenalty / 10; // e.g. 50 -> 5.0%
+      const lookupTableAddresses = meta.lookupTable.equals(PublicKey.default)
+        ? []
+        : [meta.lookupTable];
+
+      const isReady =
+        healthFactor < this.config.liquidatableHf || state.topmostTick >= liquidationTick;
+
+      if (!isReady) {
+        preStaged.push({
+          protocol: "JupiterLend",
+          targetId: `jup-vault-${meta.vaultId}-tick-${state.topmostTick}`,
+          status: "PRE_STAGED",
+          healthFactor,
+          debtMint: borrowInfo.mint,
+          debtSymbol: borrowInfo.symbol,
+          debtDecimals: meta.borrowDecimals,
+          collateralMint: supplyInfo.mint,
+          collateralSymbol: supplyInfo.symbol,
+          collateralDecimals: meta.supplyDecimals,
+          repayAmountRaw: 0n,
+          repayUsd: 0,
+          expectedCollateralRaw: 0n,
+          expectedCollateralUsd: 0,
+          liquidationBonusPct: bonusPct,
+          detectedAtMs: Date.now(),
+          jupiterVaultId: meta.vaultId,
+          jupiterMarket: this.config.jupiterLendMarket,
+          vaultStatePubkey: s.publicKey,
+          topTick: state.topmostTick,
+          liquidationTick,
+          lookupTableAddresses,
+        });
+        continue;
+      }
+
+      // Query exact liquidatable size via simulateLiquidate
+      const simLiquidations = await this.rpcManager
+        .withReadConnection(`jupSimLiq-${meta.vaultId}`, (connection) =>
+          getLiquidations({
+            vaultId: meta.vaultId,
+            connection,
+            signer: this.config.wallet.publicKey,
+            market: this.config.jupiterLendMarket,
+          })
+        )
+        .catch(() => []);
+
+      if (simLiquidations.length === 0) continue;
+
+      const debtPriceUsd = this.estimateTokenUsdPrice(borrowInfo.mint, borrowInfo.isStableUsd);
+      const colPriceUsd = this.estimateTokenUsdPrice(supplyInfo.mint, supplyInfo.isStableUsd);
+      if (debtPriceUsd <= 0) continue;
+
+      // Sum total liquidatable debt across ticks returned by the vault liquidation simulation
+      let totalAmtIn = 0n;
+      let totalAmtOut = 0n;
+      for (const item of simLiquidations) {
+        totalAmtIn += BigInt(item.amtIn);
+        totalAmtOut += BigInt(item.amtOut);
+      }
+      if (totalAmtIn === 0n || totalAmtOut === 0n) continue;
+
+      const totalRepayHuman = Number(totalAmtIn) / 10 ** meta.borrowDecimals;
+      const totalRepayUsd = totalRepayHuman * debtPriceUsd;
+      if (totalRepayUsd < this.config.minDebtUsd) continue;
+
+      // Cap partial liquidation to MAX_DEBT_USD if vault liquidatable chunk is larger
+      let repayAmountRaw = totalAmtIn;
+      let expectedCollateralRaw = totalAmtOut;
+      let repayUsd = totalRepayUsd;
+
+      if (totalRepayUsd > this.config.maxDebtUsd) {
+        const scale = this.config.maxDebtUsd / totalRepayUsd;
+        repayAmountRaw = BigInt(Math.floor(Number(totalAmtIn) * scale));
+        expectedCollateralRaw = BigInt(Math.floor(Number(totalAmtOut) * scale));
+        repayUsd = this.config.maxDebtUsd;
+      }
+
+      const expectedCollateralHuman = Number(expectedCollateralRaw) / 10 ** meta.supplyDecimals;
+      const expectedCollateralUsd =
+        colPriceUsd > 0 ? expectedCollateralHuman * colPriceUsd : repayUsd * (1 + bonusPct / 100);
+
+      liquidatable.push({
+        protocol: "JupiterLend",
+        targetId: `jup-vault-${meta.vaultId}-tick-${state.topmostTick}`,
+        status: "LIQUIDATABLE",
+        healthFactor,
+        debtMint: borrowInfo.mint,
+        debtSymbol: borrowInfo.symbol,
+        debtDecimals: meta.borrowDecimals,
+        collateralMint: supplyInfo.mint,
+        collateralSymbol: supplyInfo.symbol,
+        collateralDecimals: meta.supplyDecimals,
+        repayAmountRaw,
+        repayUsd,
+        expectedCollateralRaw,
+        expectedCollateralUsd,
+        liquidationBonusPct: bonusPct,
+        detectedAtMs: Date.now(),
+        jupiterVaultId: meta.vaultId,
+        jupiterMarket: this.config.jupiterLendMarket,
+        vaultStatePubkey: s.publicKey,
+        topTick: state.topmostTick,
+        liquidationTick,
+        lookupTableAddresses,
+      });
+    }
+
+    return { vaultsScanned, lowestHf, preStaged, liquidatable };
+  }
+
+  private async refreshAllowlistPricesFromJupiterQuote(): Promise<void> {
+    const usdcMint = USDC_MINT.toBase58();
+    await Promise.all(
+      Object.values(ALLOWED_TOKENS).map(async (token) => {
+        if (token.isStableUsd) {
+          this.jupTokenPricesUsd.set(token.mint, 1.0);
+          return;
+        }
+        try {
+          const oneUnit = BigInt(10 ** token.decimals).toString();
+          const qs = new URLSearchParams({
+            inputMint: token.mint,
+            outputMint: usdcMint,
+            amount: oneUnit,
+            slippageBps: "50",
+          });
+          const res = await fetch(`${this.config.jupiterSwapApiUrl}/quote?${qs.toString()}`);
+          if (!res.ok) return;
+          const data = (await res.json()) as { outAmount?: string };
+          if (data.outAmount) {
+            const usd = Number(data.outAmount) / 1e6;
+            if (Number.isFinite(usd) && usd > 0) {
+              this.jupTokenPricesUsd.set(token.mint, usd);
+            }
+          }
+        } catch {
+          // Fallback to Kamino reserve oracle price
+        }
+      })
+    );
+  }
+
+  private estimateTokenUsdPrice(mint: string, isStableUsd: boolean): number {
+    const cached = this.jupTokenPricesUsd.get(mint);
+    if (cached && cached > 0) return cached;
+    if (isStableUsd) return 1.0;
+
+    // Fallback check across loaded Kamino markets if available
+    for (const state of this.kaminoMarkets.values()) {
+      const reserve = state.market.getFloatRateReserveByMint(address(mint));
+      if (reserve && reserve.hasValidOraclePrice()) {
+        return reserve.getOracleMarketPrice().toNumber();
+      }
+    }
+    return 0;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Kamino Scanner (Two-Tier: Periodic Discovery + 3s Hot-Watchlist Poll)
+  // ---------------------------------------------------------------------------
+
+  private async ensureKaminoMarket(marketAddr: string): Promise<KaminoMarketState | null> {
+    const now = Date.now();
+    const existing = this.kaminoMarkets.get(marketAddr);
+
+    if (!existing) {
+      const market = await this.rpcManager.withReadKitRpc(
+        `kaminoLoadMarket-${marketAddr.slice(0, 6)}`,
+        (rpc) => KaminoMarket.load(rpc, address(marketAddr), DEFAULT_RECENT_SLOT_DURATION_MS)
+      );
+      if (!market) {
+        console.warn(`[Scanner:Kamino] Market not found: ${marketAddr}`);
+        return null;
+      }
+      const created: KaminoMarketState = {
+        marketAddress: marketAddr,
+        market,
+        lastReloadMs: now,
+        lastDiscoveryMs: 0,
+        isDiscovering: false,
+        watchlistPubkeys: new Set<Address>(),
+      };
+      this.kaminoMarkets.set(marketAddr, created);
+      return created;
+    }
+
+    if (now - existing.lastReloadMs > KAMINO_MARKET_REFRESH_INTERVAL_MS && !existing.isDiscovering) {
+      try {
+        await this.rpcManager.withReadKitRpc(
+          `kaminoReloadMarket-${marketAddr.slice(0, 6)}`,
+          async () => {
+            await existing.market.reload();
+          }
+        );
+      } catch (err) {
+        console.warn(
+          `[Scanner:Kamino] Market reload skipped for ${marketAddr.slice(0, 6)} (keeping cached reserves):`,
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+      existing.lastReloadMs = now;
+    }
+
+    return existing;
+  }
+
+  private async scanKamino(): Promise<{
+    obligationsTracked: number;
+    lowestHf: number | null;
+    preStaged: KaminoCandidate[];
+    liquidatable: KaminoCandidate[];
+  }> {
+    const preStaged: KaminoCandidate[] = [];
+    const liquidatable: KaminoCandidate[] = [];
+    let obligationsTracked = 0;
+    let lowestHf: number | null = null;
+    let latestInstant: LedgerInstant | null = null;
+    const loadedStates: KaminoMarketState[] = [];
+
+    for (const marketAddr of this.config.kaminoMarketAddresses) {
+      const state = await this.ensureKaminoMarket(marketAddr);
+      if (!state) continue;
+      loadedStates.push(state);
+    }
+
+    if (loadedStates.length === 0) {
+      return { obligationsTracked: 0, lowestHf: null, preStaged: [], liquidatable: [] };
+    }
+
+    const now = Date.now();
+    latestInstant = await this.rpcManager.withReadKitRpc("kaminoLedgerInstant", async (rpc) => {
+      try {
+        return await getCurrentLedgerInstant(rpc, "confirmed");
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("Block not available for slot")) {
+          await new Promise((r) => setTimeout(r, 500));
+          return await getCurrentLedgerInstant(rpc, "confirmed");
+        }
+        throw err;
+      }
+    });
+
+    // Sequence background discovery one market at a time (starting with smaller isolated markets)
+    // so multi-market indexing never triggers 429 bursts.
+    if (!this.kaminoDiscoveryInFlight) {
+      const pendingMarkets = loadedStates
+        .filter((s) => !s.isDiscovering && now - s.lastDiscoveryMs > KAMINO_DISCOVERY_INTERVAL_MS)
+        .sort((a, b) => {
+          // Prefer isolated markets before Main Market when both have never been discovered
+          if (a.lastDiscoveryMs === 0 && b.lastDiscoveryMs === 0) {
+            const aMain = a.marketAddress === "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF" ? 1 : 0;
+            const bMain = b.marketAddress === "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF" ? 1 : 0;
+            return aMain - bMain;
+          }
+          return a.lastDiscoveryMs - b.lastDiscoveryMs;
+        });
+
+      const nextToDiscover = pendingMarkets[0];
+      if (nextToDiscover) {
+        this.kaminoDiscoveryInFlight = true;
+        nextToDiscover.isDiscovering = true;
+        const instantSnapshot = latestInstant;
+        void this.discoverKaminoWatchlist(nextToDiscover, instantSnapshot)
+          .catch((err) => {
+            console.warn(
+              `[Scanner:Kamino] Background discovery error (${nextToDiscover.marketAddress.slice(0, 8)}):`,
+              err instanceof Error ? err.message : String(err)
+            );
+          })
+          .finally(() => {
+            nextToDiscover.lastDiscoveryMs = Date.now();
+            nextToDiscover.isDiscovering = false;
+            this.kaminoDiscoveryInFlight = false;
+          });
+      }
+    }
+
+    for (const state of loadedStates) {
+      const watchlist = Array.from(state.watchlistPubkeys);
+      obligationsTracked += watchlist.length;
+      if (watchlist.length === 0) continue;
+
+      for (const batch of chunks(watchlist, 100)) {
+        const hydrated = await this.fetchAndHydrateObligations(state.market, batch, latestInstant);
+        for (const obligation of hydrated) {
+          const bfDebt = obligation.getBorrowedMarketValueBFAdjusted().toNumber();
+          const unhealthy = obligation.getUnhealthyBorrowValue().toNumber();
+          const hf = bfDebt > 0 ? unhealthy / bfDebt : 99;
+          if (bfDebt >= this.config.minDebtUsd && (lowestHf === null || hf < lowestHf)) {
+            lowestHf = hf;
+          }
+
+          const candidate = this.evaluateKaminoObligation(state, obligation, latestInstant);
+          if (!candidate) {
+            if (bfDebt < this.config.minDebtUsd * 0.5 || hf > 1.3) {
+              state.watchlistPubkeys.delete(obligation.obligationAddress);
+            }
+            continue;
+          }
+
+          if (candidate.status === "LIQUIDATABLE") {
+            liquidatable.push(candidate);
+          } else {
+            preStaged.push(candidate);
+          }
+        }
+      }
+    }
+
+    return { obligationsTracked, lowestHf, preStaged, liquidatable };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Interest-Accrual Liquidation Sniper (500ms in-memory projection loop)
+  // ---------------------------------------------------------------------------
+
+  private syncAccrualWatchlist(preStaged: LiquidationCandidate[]): void {
+    const next = new Map<string, AccrualWatchItem>();
+    const now = Date.now();
+
+    for (const candidate of preStaged) {
+      if (
+        candidate.healthFactor < ACCRUAL_WATCH_MIN_HF ||
+        candidate.healthFactor > ACCRUAL_WATCH_MAX_HF
+      ) {
+        continue;
+      }
+
+      const annualNetDriftRate = this.estimateAnnualDriftRate(candidate);
+      const prev = this.accrualWatchlist.get(candidate.targetId);
+
+      next.set(candidate.targetId, {
+        candidate,
+        baselineMs: now,
+        annualNetDriftRate,
+        lastTriggeredMs: prev?.lastTriggeredMs ?? 0,
+      });
+    }
+
+    this.accrualWatchlist = next;
+  }
+
+  private estimateAnnualDriftRate(candidate: LiquidationCandidate): number {
+    if (candidate.protocol === "JupiterLend") {
+      const meta = this.jupVaultMetaCache.get(candidate.jupiterVaultId);
+      return meta?.observedNetDriftApr ?? 0.08;
+    }
+
+    // Kamino: compute BF-weighted annual borrow APR across active borrows
+    const instant = {
+      slot: candidate.currentSlot as never,
+      blockTime: candidate.currentBlockTime as never,
+    };
+    let totalBfUsd = 0;
+    let weightedApr = 0;
+
+    for (const b of candidate.obligation.getBorrows()) {
+      const reserve = candidate.kaminoMarket.getReserveByAddress(b.reserveAddress);
+      if (!reserve) continue;
+      const bf = reserve.getBorrowFactor().toNumber();
+      const bfUsd = b.marketValueRefreshed.toNumber() * bf;
+      if (bfUsd <= 0) continue;
+
+      let apr = 0.08;
+      try {
+        apr = Math.max(0.01, reserve.calculateBorrowAPR(instant, 0));
+      } catch {
+        apr = 0.08;
+      }
+      totalBfUsd += bfUsd;
+      weightedApr += bfUsd * apr;
+    }
+
+    return totalBfUsd > 0 ? weightedApr / totalBfUsd : 0.08;
+  }
+
+  private async runAccrualSniperTick(): Promise<void> {
+    this.lastAccrualTickAtMs = Date.now();
+    if (this.accrualTickBusy || !this.onHotLiquidationCb || this.accrualWatchlist.size === 0) {
+      return;
+    }
+    this.accrualTickBusy = true;
+
+    try {
+      const now = Date.now();
+      for (const item of this.accrualWatchlist.values()) {
+        if (now - item.lastTriggeredMs < 2000) continue;
+
+        const elapsedSec = Math.max(0, (now - item.baselineMs) / 1000);
+        const accrualFactor = 1 + item.annualNetDriftRate * (elapsedSec / SECONDS_PER_YEAR);
+        const projectedHf = item.candidate.healthFactor / accrualFactor;
+
+        if (projectedHf < this.config.liquidatableHf) {
+          item.lastTriggeredMs = now;
+          const ready = await this.reevaluatePreStagedCandidate(item.candidate).catch(() => null);
+          if (ready) {
+            console.log(
+              `[AccrualSniper] ${ready.targetId} crossed HF=${ready.healthFactor.toFixed(5)} < ${this.config.liquidatableHf} via accrued interest (proj=${projectedHf.toFixed(5)}) -> executing!`
+            );
+            await this.onHotLiquidationCb(ready);
+          }
+        }
+      }
+    } finally {
+      this.accrualTickBusy = false;
+    }
+  }
+
+  private async discoverKaminoWatchlist(
+    state: KaminoMarketState,
+    instant: LedgerInstant
+  ): Promise<void> {
+    const market = state.market;
+    const hasDebtOffset = Obligation.layout.offsetOf("hasDebt");
+    const filters: Array<
+      | { dataSize: number }
+      | { memcmp: { offset: number; bytes: string; encoding?: "base58" | "base64" } }
+    > = [
+      { dataSize: Obligation.layout.span + 8 },
+      {
+        memcmp: {
+          offset: 32,
+          bytes: market.address.toString(),
+          encoding: "base58",
+        },
+      },
+      ...(hasDebtOffset !== undefined
+        ? [
+            {
+              memcmp: {
+                offset: 8 + hasDebtOffset,
+                bytes: bs58.encode(Uint8Array.from([1])),
+                encoding: "base58" as const,
+              },
+            },
+          ]
+        : []),
+    ];
+
+    const isIncremental = state.lastScannedSlot !== undefined && state.lastScannedSlot > 0;
+    const v2Res = await this.rpcManager.getProgramAccountsV2({
+      programId: market.programId.toString(),
+      filters,
+      dataSlice: { offset: 0, length: 0 },
+      changedSinceSlot: isIncremental ? state.lastScannedSlot : undefined,
+      limit: 2500,
+    });
+    state.lastScannedSlot = v2Res.slot;
+
+    const allPubkeys = v2Res.accounts.map((entry) => address(entry.pubkey));
+    if (allPubkeys.length === 0) {
+      if (isIncremental) {
+        console.log(
+          `[Scanner:Kamino] Incremental refresh (${state.market.getName()}): 0 modified obligations since slot ${state.lastScannedSlot}.`
+        );
+      }
+      return;
+    }
+
+    const batches = chunks(allPubkeys, 100);
+    const privatePoolCount = Math.max(1, this.rpcManager.getPrivateReadPoolSize());
+    const batchDelayMs =
+      privatePoolCount === 1 ? 950 : Math.max(120, Math.floor(600 / privatePoolCount));
+    console.log(
+      `[Scanner:Kamino] ${isIncremental ? "Incremental indexing" : "Indexing"} ${allPubkeys.length} active-debt obligations in ${state.market.getName()} (${state.marketAddress.slice(0, 6)}..., ${batches.length} batches, ${batchDelayMs}ms pacing across ${privatePoolCount} private RPC(s))...`
+    );
+
+    // Process in batches of 100 rotated across the free RPC pool; add hot targets incrementally
+    for (let b = 0; b < batches.length; b++) {
+      const batch = batches[b];
+      const obligations = await this.fetchAndHydrateObligations(market, batch, instant).catch(
+        (err) => {
+          console.warn(
+            "[Scanner:Kamino] Discovery batch skipped:",
+            err instanceof Error ? err.message : String(err)
+          );
+          return [] as KaminoObligation[];
+        }
+      );
+
+      for (const ob of obligations) {
+        const totalBorrowUsd = ob.getBorrowedMarketValue().toNumber();
+        const bfBorrowUsd = ob.getBorrowedMarketValueBFAdjusted().toNumber();
+        if (totalBorrowUsd < this.config.minDebtUsd * 0.7 || totalBorrowUsd > this.config.maxDebtUsd * 1.4) {
+          continue;
+        }
+        if (bfBorrowUsd <= 0) continue;
+
+        const hf = ob.getUnhealthyBorrowValue().toNumber() / bfBorrowUsd;
+        if (hf >= HOT_WATCHLIST_HF_THRESHOLD) continue;
+
+        // Only track obligations that have at least one allowlisted collateral + debt pair
+        if (this.findBestAllowedKaminoPair(market, ob)) {
+          state.watchlistPubkeys.add(ob.obligationAddress);
+        }
+      }
+
+      if ((b + 1) % 50 === 0 || b === batches.length - 1) {
+        console.log(
+          `[Scanner:Kamino] Discovery progress ${b + 1}/${batches.length} batches | Hot watchlist: ${state.watchlistPubkeys.size}`
+        );
+      }
+      // Adaptive pacing so free-tier RPCs never hit 429 rate-limit loops
+      await new Promise((resolve) => setTimeout(resolve, batchDelayMs));
+    }
+
+    console.log(
+      `[Scanner:Kamino] Discovery complete for ${state.marketAddress.slice(0, 8)}...: ${allPubkeys.length} total accounts, ${state.watchlistPubkeys.size} hot watchlist targets (HF < ${HOT_WATCHLIST_HF_THRESHOLD}).`
+    );
+  }
+
+  public getAccrualWatchlistSize(): number {
+    return this.accrualWatchlist.size;
+  }
+
+  private async fetchAndHydrateObligations(
+    market: KaminoMarket,
+    pubkeys: Address[],
+    instant: LedgerInstant
+  ): Promise<KaminoObligation[]> {
+    const accountsRes = await this.rpcManager.withReadKitRpc("kaminoFetchObligations", (rpc) =>
+      rpc.getMultipleAccounts(pubkeys, { encoding: "base64" }).send()
+    );
+
+    const collateralExchangeRates = new Map<Address, Decimal>();
+    const cumulativeBorrowRates = new Map<Address, Decimal>();
+    const out: KaminoObligation[] = [];
+
+    for (let i = 0; i < accountsRes.value.length; i++) {
+      const raw = accountsRes.value[i];
+      if (!raw) continue;
+      try {
+        const dataBuf = Buffer.from(raw.data[0], "base64");
+        const decoded = Obligation.decode(dataBuf);
+        if (decoded.hasDebt === 0) continue;
+
+        KaminoObligation.addRatesForObligation(
+          market,
+          decoded.deposits,
+          decoded.borrows,
+          collateralExchangeRates,
+          cumulativeBorrowRates,
+          instant
+        );
+
+        const hydrated = new KaminoObligation(
+          market,
+          pubkeys[i],
+          decoded,
+          collateralExchangeRates,
+          cumulativeBorrowRates
+        );
+        out.push(hydrated);
+      } catch {
+        // Ignore malformed or obsolete obligation accounts
+      }
+    }
+
+    return out;
+  }
+
+  private findBestAllowedKaminoPair(
+    market: KaminoMarket,
+    obligation: KaminoObligation
+  ): {
+    borrowReserve: KaminoReserve;
+    depositReserve: KaminoReserve;
+    borrowAmountLamports: Decimal;
+    borrowUsd: number;
+    depositUsd: number;
+  } | null {
+    const usdcAddr = USDC_MINT.toBase58();
+    const borrows = obligation.getBorrows();
+    const deposits = obligation.getDeposits();
+    if (borrows.length === 0 || deposits.length === 0) return null;
+
+    let bestBorrow: { reserve: KaminoReserve; amount: Decimal; usd: number } | null = null;
+    for (const b of borrows) {
+      const mintStr = b.mintAddress.toString();
+      if (!isAllowedTokenMint(mintStr)) continue;
+      const reserve = market.getReserveByAddress(b.reserveAddress);
+      if (!reserve || !reserve.hasValidOraclePrice()) continue;
+      const usd = b.marketValueRefreshed.toNumber();
+      if (usd <= 0) continue;
+
+      const isUsdc = mintStr === usdcAddr;
+      const bestIsUsdc = bestBorrow?.reserve.getLiquidityMint().toString() === usdcAddr;
+      if (!bestBorrow || (isUsdc && !bestIsUsdc) || (isUsdc === bestIsUsdc && usd > bestBorrow.usd)) {
+        bestBorrow = { reserve, amount: b.amount, usd };
+      }
+    }
+
+    if (!bestBorrow) return null;
+
+    let bestDeposit: { reserve: KaminoReserve; usd: number } | null = null;
+    for (const d of deposits) {
+      const mintStr = d.mintAddress.toString();
+      if (!isAllowedTokenMint(mintStr)) continue;
+      const reserve = market.getReserveByAddress(d.reserveAddress);
+      if (!reserve || !reserve.hasValidOraclePrice()) continue;
+      const usd = d.marketValueRefreshed.toNumber();
+      if (usd <= 0) continue;
+
+      if (!bestDeposit || usd > bestDeposit.usd) {
+        bestDeposit = { reserve, usd };
+      }
+    }
+
+    if (!bestDeposit) return null;
+
+    return {
+      borrowReserve: bestBorrow.reserve,
+      depositReserve: bestDeposit.reserve,
+      borrowAmountLamports: bestBorrow.amount,
+      borrowUsd: bestBorrow.usd,
+      depositUsd: bestDeposit.usd,
+    };
+  }
+
+  private evaluateKaminoObligation(
+    state: KaminoMarketState,
+    obligation: KaminoObligation,
+    instant: LedgerInstant
+  ): KaminoCandidate | null {
+    const totalBorrowUsd = obligation.getBorrowedMarketValue().toNumber();
+    const bfBorrowUsd = obligation.getBorrowedMarketValueBFAdjusted().toNumber();
+    if (bfBorrowUsd <= 0) return null;
+
+    const unhealthyUsd = obligation.getUnhealthyBorrowValue().toNumber();
+    const healthFactor = unhealthyUsd / bfBorrowUsd;
+
+    if (healthFactor >= this.config.nearLiquidationHf) return null;
+
+    // Enforce $50 - $1,500 target debt window
+    if (totalBorrowUsd < this.config.minDebtUsd || totalBorrowUsd > this.config.maxDebtUsd) {
+      return null;
+    }
+
+    const pair = this.findBestAllowedKaminoPair(state.market, obligation);
+    if (!pair) return null;
+
+    const debtMintStr = pair.borrowReserve.getLiquidityMint().toString();
+    const colMintStr = pair.depositReserve.getLiquidityMint().toString();
+    const debtToken = getAllowedToken(debtMintStr)!;
+    const colToken = getAllowedToken(colMintStr)!;
+    const bonusFraction = pair.depositReserve.stats.minLiquidationBonus; // e.g., 0.05 = 5%
+    const bonusPct = bonusFraction * 100;
+
+    // Kamino's standard close factor is 20% for healthy liquidation band, up to 100% for severe bad debt.
+    const closeFactor = healthFactor < 0.9 ? 1.0 : 0.2;
+    const targetRepayUsd = Math.min(
+      pair.borrowUsd * closeFactor,
+      pair.depositUsd / (1 + bonusFraction),
+      this.config.maxDebtUsd
+    );
+
+    // Ensure the actual single liquidation leg is worthwhile (at least $10 so bonus can clear $0.75)
+    if (targetRepayUsd < 10) return null;
+
+    const repayRatio = targetRepayUsd / pair.borrowUsd;
+    const repayAmountLamports = pair.borrowAmountLamports.mul(repayRatio).floor();
+    const repayAmountRaw = BigInt(repayAmountLamports.toFixed(0));
+    if (repayAmountRaw <= 0n) return null;
+
+    const colPriceUsd = pair.depositReserve.getOracleMarketPrice().toNumber();
+    if (colPriceUsd <= 0) return null;
+
+    const expectedCollateralUsd = targetRepayUsd * (1 + bonusFraction);
+    const isReady = healthFactor < this.config.liquidatableHf;
+
+    // Skip liquidatable dust whose gross liquidation bonus cannot even clear MIN_PROFIT_USD ($0.75)
+    if (isReady && expectedCollateralUsd - targetRepayUsd < this.config.minProfitUsd) {
+      return null;
+    }
+
+    const expectedCollateralHuman = expectedCollateralUsd / colPriceUsd;
+    const expectedCollateralRaw = BigInt(
+      Math.floor(expectedCollateralHuman * 10 ** colToken.decimals)
+    );
+
+    const minCollateralHuman =
+      (expectedCollateralHuman * (10_000 - this.config.maxSlippageBps)) / 10_000;
+    const minCollateralReceiveAmount = new BN(
+      Math.max(1, Math.floor(minCollateralHuman * 10 ** colToken.decimals))
+    );
+
+    return {
+      protocol: "Kamino",
+      targetId: `kamino-${obligation.obligationAddress.toString()}`,
+      status: isReady ? "LIQUIDATABLE" : "PRE_STAGED",
+      healthFactor,
+      debtMint: debtMintStr,
+      debtSymbol: debtToken.symbol,
+      debtDecimals: debtToken.decimals,
+      collateralMint: colMintStr,
+      collateralSymbol: colToken.symbol,
+      collateralDecimals: colToken.decimals,
+      repayAmountRaw,
+      repayUsd: targetRepayUsd,
+      expectedCollateralRaw,
+      expectedCollateralUsd,
+      liquidationBonusPct: bonusPct,
+      detectedAtMs: Date.now(),
+      kaminoMarketAddress: state.marketAddress,
+      kaminoMarket: state.market,
+      obligation,
+      obligationOwner: obligation.state.owner,
+      repayReserveAddress: pair.borrowReserve.address,
+      withdrawReserveAddress: pair.depositReserve.address,
+      minCollateralReceiveAmount,
+      currentSlot: instant.slot,
+      currentBlockTime: instant.blockTime,
+    };
+  }
+}

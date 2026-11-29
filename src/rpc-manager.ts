@@ -1,0 +1,829 @@
+import { createSolanaRpc, Rpc, SolanaRpcApi } from "@solana/kit";
+import {
+  AddressLookupTableAccount,
+  Commitment,
+  Connection,
+  PublicKey,
+  SimulatedTransactionResponse,
+  VersionedTransaction,
+} from "@solana/web3.js";
+import { BotConfig } from "./config.js";
+
+interface ReadEndpointSlot {
+  url: string;
+  label: string;
+  weight: number;
+  connection: Connection;
+  kitRpc: Rpc<SolanaRpcApi>;
+  consecutiveFailures: number;
+  cooldownUntilMs: number;
+  nextAvailableAtMs: number;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+class EndpointGate {
+  private nextSlotMs = 0;
+  private readonly minIntervalMs: number;
+
+  constructor(maxRps: number) {
+    this.minIntervalMs = Math.ceil(1000 / Math.max(1, maxRps));
+  }
+
+  public async acquire(): Promise<void> {
+    const now = Date.now();
+    const waitMs = Math.max(0, this.nextSlotMs - now);
+    this.nextSlotMs = Math.max(now, this.nextSlotMs) + this.minIntervalMs;
+    if (waitMs > 0) {
+      await sleep(waitMs);
+    }
+  }
+}
+
+function maskUrl(url: string): string {
+  try {
+    const u = new URL(url);
+    if (u.searchParams.has("api-key")) {
+      u.searchParams.set("api-key", "***");
+    }
+    const parts = u.pathname.split("/").filter(Boolean);
+    if (parts.length > 0 && parts[parts.length - 1].length > 16) {
+      parts[parts.length - 1] = `${parts[parts.length - 1].slice(0, 6)}***`;
+      u.pathname = `/${parts.join("/")}`;
+    }
+    return u.toString();
+  } catch {
+    return url.slice(0, 32) + "...";
+  }
+}
+
+function inferEndpointWeight(url: string): number {
+  const lower = url.toLowerCase();
+  if (lower.includes("mainnet-beta.solana.com") || lower.includes("devnet.solana.com")) {
+    return 1; // Public RPC gets lowest weight
+  }
+  if (lower.includes("helius")) return 4;
+  if (lower.includes("quicknode") || lower.includes("quiknode")) return 3;
+  if (lower.includes("alchemy") || lower.includes("chainstack") || lower.includes("triton")) {
+    return 3;
+  }
+  return 2;
+}
+
+function isRateLimitError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    msg.includes("429") ||
+    msg.includes("too many requests") ||
+    msg.includes("rate limit") ||
+    msg.includes("ratelimit") ||
+    msg.includes("credits")
+  );
+}
+
+function isTransientNetworkError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    msg.includes("econnreset") ||
+    msg.includes("etimedout") ||
+    msg.includes("fetch failed") ||
+    msg.includes("socket hang up") ||
+    msg.includes("502") ||
+    msg.includes("503") ||
+    msg.includes("504")
+  );
+}
+
+function extractHttpStatus(err: unknown): number | null {
+  const msg = err instanceof Error ? err.message : String(err);
+  const match = msg.match(/\b(401|403|429|500|502|503|504)\b/);
+  return match ? Number(match[1]) : null;
+}
+
+function isAuthError(err: unknown, httpStatus: number | null): boolean {
+  if (httpStatus === 401 || httpStatus === 403) return true;
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return msg.includes("unauthorized") || msg.includes("forbidden") || msg.includes("invalid api key");
+}
+
+function classifyProviderKey(url: string): "helius" | "alchemy" | "other" {
+  const lower = url.toLowerCase();
+  if (lower.includes("helius")) return "helius";
+  if (lower.includes("alchemy")) return "alchemy";
+  return "other";
+}
+
+function providerDisplayName(key: "helius" | "alchemy" | "other", fallbackLabel: string): string {
+  if (key === "helius") return "Helius RPC";
+  if (key === "alchemy") return "Alchemy RPC";
+  return fallbackLabel;
+}
+
+export type EndpointHealthState = "OK" | "DEGRADED" | "DOWN";
+
+export interface RpcEndpointHealth {
+  key: "helius" | "alchemy" | "other";
+  name: string;
+  configured: boolean;
+  status: EndpointHealthState;
+  lastOkAtMs: number;
+  lastErrorAtMs: number;
+  lastHttpStatus: number | null;
+  consecutive429s: number;
+  consecutiveFailures: number;
+  lastErrorMsg: string | null;
+}
+
+export interface ProgramAccountV2Item {
+  pubkey: string;
+  dataBase64: string;
+  lamports: number;
+  owner: string;
+  executable: boolean;
+}
+
+export interface RpcHealthAlertEvent {
+  serviceKey: string;
+  serviceName: string;
+  kind: "auth" | "rate_limit" | "error" | "recovered";
+  httpStatus: number | null;
+  detail: string;
+}
+
+export class RpcManager {
+  private readonly readSlots: ReadEndpointSlot[];
+  private readonly weightedSchedule: number[];
+  private scheduleCursor = 0;
+
+  /** Dedicated Helius connection reserved exclusively for simulateTransaction, sendTransaction & wallet checks. */
+  private readonly heliusConnection: Connection;
+  private readonly heliusUrl: string;
+  private readonly heliusGate: EndpointGate;
+  private readonly readGates = new Map<string, EndpointGate>();
+  private readonly altCache = new Map<string, { value: AddressLookupTableAccount; expiresAt: number }>();
+  private readonly providerHealth = new Map<string, RpcEndpointHealth>();
+  private healthListener: ((event: RpcHealthAlertEvent) => void) | null = null;
+
+  constructor(config: Pick<BotConfig, "readRpcEndpoints" | "heliusRpcUrl">) {
+    this.heliusUrl = config.heliusRpcUrl;
+    this.heliusConnection = new Connection(this.heliusUrl, {
+      commitment: "confirmed",
+      confirmTransactionInitialTimeout: 45_000,
+      disableRetryOnRateLimit: true,
+    });
+
+    const singleEndpointMode =
+      config.readRpcEndpoints.length === 1 && config.readRpcEndpoints[0] === config.heliusRpcUrl;
+    const perEndpointRps = singleEndpointMode ? 3 : 7;
+    this.heliusGate = new EndpointGate(perEndpointRps);
+
+    this.providerHealth.set("helius", {
+      key: "helius",
+      name: "Helius RPC",
+      configured: Boolean(this.heliusUrl),
+      status: "OK",
+      lastOkAtMs: 0,
+      lastErrorAtMs: 0,
+      lastHttpStatus: null,
+      consecutive429s: 0,
+      consecutiveFailures: 0,
+      lastErrorMsg: null,
+    });
+    this.providerHealth.set("alchemy", {
+      key: "alchemy",
+      name: "Alchemy RPC",
+      configured: config.readRpcEndpoints.some((u) => classifyProviderKey(u) === "alchemy"),
+      status: config.readRpcEndpoints.some((u) => classifyProviderKey(u) === "alchemy") ? "OK" : "DOWN",
+      lastOkAtMs: 0,
+      lastErrorAtMs: 0,
+      lastHttpStatus: null,
+      consecutive429s: 0,
+      consecutiveFailures: 0,
+      lastErrorMsg: config.readRpcEndpoints.some((u) => classifyProviderKey(u) === "alchemy")
+        ? null
+        : "Not configured in RPC_ENDPOINTS",
+    });
+
+    this.readSlots = config.readRpcEndpoints.map((url) => {
+      this.readGates.set(
+        url,
+        url === this.heliusUrl ? this.heliusGate : new EndpointGate(perEndpointRps)
+      );
+      const pKey = classifyProviderKey(url);
+      if (pKey === "other" && !this.providerHealth.has(url)) {
+        this.providerHealth.set(url, {
+          key: "other",
+          name: maskUrl(url),
+          configured: true,
+          status: "OK",
+          lastOkAtMs: 0,
+          lastErrorAtMs: 0,
+          lastHttpStatus: null,
+          consecutive429s: 0,
+          consecutiveFailures: 0,
+          lastErrorMsg: null,
+        });
+      }
+      return {
+        url,
+        label: maskUrl(url),
+        weight: inferEndpointWeight(url),
+        connection: new Connection(url, {
+          commitment: "confirmed",
+          disableRetryOnRateLimit: true,
+        }),
+        kitRpc: createSolanaRpc(url),
+        consecutiveFailures: 0,
+        cooldownUntilMs: 0,
+        nextAvailableAtMs: 0,
+      };
+    });
+
+    this.weightedSchedule = [];
+    this.readSlots.forEach((slot, idx) => {
+      for (let w = 0; w < slot.weight; w++) {
+        this.weightedSchedule.push(idx);
+      }
+    });
+
+    console.log(
+      `[RPC] Initialized ${this.readSlots.length} read endpoint(s) (schedule length ${this.weightedSchedule.length}) + dedicated Helius execution endpoint (${maskUrl(this.heliusUrl)}).`
+    );
+  }
+
+  public getReadPoolSize(): number {
+    return this.readSlots.length;
+  }
+
+  public getPrivateReadPoolSize(): number {
+    return this.readSlots.filter(
+      (s) => !s.url.includes("mainnet-beta.solana.com") && !s.url.includes("devnet.solana.com")
+    ).length;
+  }
+
+  public getExecutionConnection(): Connection {
+    return this.heliusConnection;
+  }
+
+  private pickNextReadSlot(): ReadEndpointSlot {
+    const now = Date.now();
+    const total = this.weightedSchedule.length;
+
+    for (let i = 0; i < total; i++) {
+      const slotIndex = this.weightedSchedule[(this.scheduleCursor + i) % total];
+      const slot = this.readSlots[slotIndex];
+      if (slot.cooldownUntilMs <= now) {
+        this.scheduleCursor = (this.scheduleCursor + i + 1) % total;
+        return slot;
+      }
+    }
+
+    // All slots are in cooldown: pick the one whose cooldown expires earliest
+    let best = this.readSlots[0];
+    for (const slot of this.readSlots) {
+      if (slot.cooldownUntilMs < best.cooldownUntilMs) {
+        best = slot;
+      }
+    }
+    return best;
+  }
+
+  public setHealthListener(listener: ((event: RpcHealthAlertEvent) => void) | null): void {
+    this.healthListener = listener;
+  }
+
+  public getHealthSnapshot(): {
+    helius: RpcEndpointHealth;
+    alchemy: RpcEndpointHealth;
+    all: RpcEndpointHealth[];
+  } {
+    const helius = { ...this.providerHealth.get("helius")! };
+    const alchemy = { ...this.providerHealth.get("alchemy")! };
+    return {
+      helius,
+      alchemy,
+      all: Array.from(this.providerHealth.values()).map((entry) => ({ ...entry })),
+    };
+  }
+
+  public async pingEndpoint(kind: "helius" | "alchemy"): Promise<{
+    ok: boolean;
+    latencyMs: number;
+    slot?: number;
+    error?: string;
+    httpStatus?: number | null;
+  }> {
+    const startedAt = Date.now();
+    if (kind === "helius") {
+      try {
+        await this.heliusGate.acquire();
+        const slot = await this.heliusConnection.getSlot("confirmed");
+        this.recordProviderSuccess(this.heliusUrl);
+        return { ok: true, latencyMs: Date.now() - startedAt, slot };
+      } catch (err) {
+        this.recordProviderFailure(this.heliusUrl, err);
+        return {
+          ok: false,
+          latencyMs: Date.now() - startedAt,
+          error: err instanceof Error ? err.message : String(err),
+          httpStatus: extractHttpStatus(err),
+        };
+      }
+    }
+
+    const alchemySlot = this.readSlots.find((s) => classifyProviderKey(s.url) === "alchemy");
+    if (!alchemySlot) {
+      return {
+        ok: false,
+        latencyMs: 0,
+        error: "Alchemy RPC is not configured in RPC_ENDPOINTS",
+        httpStatus: null,
+      };
+    }
+
+    try {
+      const gate = this.readGates.get(alchemySlot.url);
+      if (gate) await gate.acquire();
+      const slot = await alchemySlot.connection.getSlot("confirmed");
+      this.markSuccess(alchemySlot);
+      return { ok: true, latencyMs: Date.now() - startedAt, slot };
+    } catch (err) {
+      this.markFailure(alchemySlot, err);
+      return {
+        ok: false,
+        latencyMs: Date.now() - startedAt,
+        error: err instanceof Error ? err.message : String(err),
+        httpStatus: extractHttpStatus(err),
+      };
+    }
+  }
+
+  private getOrCreateProviderHealth(url: string, fallbackLabel?: string): RpcEndpointHealth {
+    const pKey = classifyProviderKey(url);
+    const mapKey = pKey === "other" ? url : pKey;
+    let entry = this.providerHealth.get(mapKey);
+    if (!entry) {
+      entry = {
+        key: pKey,
+        name: providerDisplayName(pKey, fallbackLabel ?? maskUrl(url)),
+        configured: true,
+        status: "OK",
+        lastOkAtMs: 0,
+        lastErrorAtMs: 0,
+        lastHttpStatus: null,
+        consecutive429s: 0,
+        consecutiveFailures: 0,
+        lastErrorMsg: null,
+      };
+      this.providerHealth.set(mapKey, entry);
+    }
+    return entry;
+  }
+
+  private recordProviderSuccess(url: string, fallbackLabel?: string): void {
+    const entry = this.getOrCreateProviderHealth(url, fallbackLabel);
+    const prevStatus = entry.status;
+    entry.status = "OK";
+    entry.lastOkAtMs = Date.now();
+    entry.consecutive429s = 0;
+    entry.consecutiveFailures = 0;
+    entry.lastHttpStatus = null;
+    entry.lastErrorMsg = null;
+
+    if ((prevStatus === "DEGRADED" || prevStatus === "DOWN") && entry.configured) {
+      this.healthListener?.({
+        serviceKey: `rpc:${entry.key === "other" ? entry.name : entry.key}`,
+        serviceName: entry.name,
+        kind: "recovered",
+        httpStatus: null,
+        detail: `${entry.name} responded normally again.`,
+      });
+    }
+  }
+
+  private recordProviderFailure(url: string, err: unknown, fallbackLabel?: string): void {
+    const entry = this.getOrCreateProviderHealth(url, fallbackLabel);
+    const httpStatus = extractHttpStatus(err);
+    const msg = err instanceof Error ? err.message : String(err);
+    const rateLimited = isRateLimitError(err);
+    const authErr = isAuthError(err, httpStatus);
+
+    entry.lastErrorAtMs = Date.now();
+    entry.lastHttpStatus = httpStatus;
+    entry.lastErrorMsg = msg.slice(0, 180);
+    entry.consecutiveFailures += 1;
+    entry.consecutive429s = rateLimited ? entry.consecutive429s + 1 : 0;
+
+    if (authErr) {
+      entry.status = "DOWN";
+      this.healthListener?.({
+        serviceKey: `rpc:${entry.key === "other" ? entry.name : entry.key}`,
+        serviceName: entry.name,
+        kind: "auth",
+        httpStatus: httpStatus ?? 401,
+        detail: `${entry.name} returned ${httpStatus ?? "auth"} error: ${entry.lastErrorMsg}`,
+      });
+      return;
+    }
+
+    if (rateLimited) {
+      entry.status = entry.consecutive429s >= 5 ? "DOWN" : "DEGRADED";
+      if (entry.consecutive429s >= 3) {
+        this.healthListener?.({
+          serviceKey: `rpc:${entry.key === "other" ? entry.name : entry.key}`,
+          serviceName: entry.name,
+          kind: "rate_limit",
+          httpStatus: httpStatus ?? 429,
+          detail: `${entry.name} hit ${entry.consecutive429s} consecutive 429 rate-limit errors.`,
+        });
+      }
+      return;
+    }
+
+    if (entry.consecutiveFailures >= 3) {
+      entry.status = "DEGRADED";
+    }
+  }
+
+  private markSuccess(slot: ReadEndpointSlot): void {
+    slot.consecutiveFailures = 0;
+    slot.cooldownUntilMs = 0;
+    this.recordProviderSuccess(slot.url, slot.label);
+  }
+
+  private markFailure(slot: ReadEndpointSlot, err: unknown): number {
+    slot.consecutiveFailures += 1;
+    this.recordProviderFailure(slot.url, err, slot.label);
+    const isPublic =
+      slot.url.includes("mainnet-beta.solana.com") || slot.url.includes("devnet.solana.com");
+    const baseMs = isRateLimitError(err) ? (isPublic ? 30_000 : 2_000) : isPublic ? 15_000 : 750;
+    const backoffMs = Math.min(60_000, baseMs * Math.pow(2, slot.consecutiveFailures - 1));
+    slot.cooldownUntilMs = Date.now() + backoffMs;
+    return backoffMs;
+  }
+
+  public async withReadConnection<T>(
+    label: string,
+    fn: (connection: Connection, rpcUrl: string) => Promise<T>,
+    maxAttempts = Math.max(3, this.readSlots.length * 2)
+  ): Promise<T> {
+    return this.executeWithRotation(label, (slot) => fn(slot.connection, slot.url), maxAttempts);
+  }
+
+  public async withReadKitRpc<T>(
+    label: string,
+    fn: (rpc: Rpc<SolanaRpcApi>, rpcUrl: string) => Promise<T>,
+    maxAttempts = Math.max(3, this.readSlots.length * 2)
+  ): Promise<T> {
+    return this.executeWithRotation(label, (slot) => fn(slot.kitRpc, slot.url), maxAttempts);
+  }
+
+  private async executeWithRotation<T>(
+    label: string,
+    fn: (slot: ReadEndpointSlot) => Promise<T>,
+    maxAttempts: number
+  ): Promise<T> {
+    let lastError: unknown;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const slot = this.pickNextReadSlot();
+      const now = Date.now();
+      if (slot.cooldownUntilMs > now) {
+        const waitMs = Math.min(5000, slot.cooldownUntilMs - now);
+        await sleep(waitMs);
+      }
+      const gate = this.readGates.get(slot.url);
+      if (gate) {
+        await gate.acquire();
+      }
+
+      try {
+        const result = await fn(slot);
+        this.markSuccess(slot);
+        return result;
+      } catch (err) {
+        lastError = err;
+        const rateLimited = isRateLimitError(err);
+        const transient = isTransientNetworkError(err);
+        const httpStatus = extractHttpStatus(err);
+        const authErr = isAuthError(err, httpStatus);
+
+        if (authErr) {
+          this.markFailure(slot, err);
+          console.error(
+            `[RPC] ${label} hit HTTP ${httpStatus ?? "auth"} error on ${slot.label} (attempt ${attempt}/${maxAttempts})`
+          );
+          if (this.readSlots.length > 1) {
+            continue;
+          }
+          throw err;
+        }
+
+        if (rateLimited || transient) {
+          const backoffMs = this.markFailure(slot, err);
+          console.warn(
+            `[RPC] ${label} hit ${rateLimited ? "429 rate-limit" : "transient error"} on ${slot.label} (attempt ${attempt}/${maxAttempts}), backing off ${backoffMs}ms`
+          );
+          if (this.readSlots.length === 1) {
+            await sleep(Math.min(backoffMs, 4000));
+          }
+          continue;
+        }
+
+        // Non-rate-limit RPC error (e.g. account not found / program error): do not spin unnecessarily
+        throw err;
+      }
+    }
+
+    const detail = `[RPC] ${label} exhausted ${maxAttempts} attempt(s) across read pool: ${
+      lastError instanceof Error ? lastError.message : String(lastError)
+    }`;
+    this.healthListener?.({
+      serviceKey: "rpc:pool-exhausted",
+      serviceName: "RPC Read Pool",
+      kind: isRateLimitError(lastError) ? "rate_limit" : "error",
+      httpStatus: extractHttpStatus(lastError),
+      detail,
+    });
+    throw new Error(detail);
+  }
+
+  public async fetchAddressLookupTables(
+    addresses: PublicKey[]
+  ): Promise<AddressLookupTableAccount[]> {
+    const now = Date.now();
+    const result: AddressLookupTableAccount[] = [];
+    const missing: PublicKey[] = [];
+
+    for (const addr of addresses) {
+      const key = addr.toBase58();
+      const cached = this.altCache.get(key);
+      if (cached && cached.expiresAt > now) {
+        result.push(cached.value);
+      } else {
+        missing.push(addr);
+      }
+    }
+
+    if (missing.length > 0) {
+      for (let i = 0; i < missing.length; i += 100) {
+        const batch = missing.slice(i, i + 100);
+        const infos = await this.withReadConnection("fetchALTsBatch", (conn) =>
+          conn.getMultipleAccountsInfo(batch, "confirmed")
+        );
+
+        infos.forEach((info, idx) => {
+          if (!info) return;
+          try {
+            const pk = batch[idx];
+            const state = AddressLookupTableAccount.deserialize(info.data);
+            const altAccount = new AddressLookupTableAccount({ key: pk, state });
+            this.altCache.set(pk.toBase58(), {
+              value: altAccount,
+              expiresAt: now + 5 * 60_000,
+            });
+            result.push(altAccount);
+          } catch {
+            // Skip invalid/non-ALT accounts
+          }
+        });
+      }
+    }
+
+    return result;
+  }
+
+  public async getLatestBlockhash(commitment: Commitment = "confirmed") {
+    await this.heliusGate.acquire();
+    try {
+      const res = await this.heliusConnection.getLatestBlockhash(commitment);
+      this.recordProviderSuccess(this.heliusUrl);
+      return res;
+    } catch (err) {
+      this.recordProviderFailure(this.heliusUrl, err);
+      throw err;
+    }
+  }
+
+  public async getWalletSolBalance(pubkey: PublicKey): Promise<number> {
+    await this.heliusGate.acquire();
+    try {
+      const lamports = await this.heliusConnection.getBalance(pubkey, "confirmed");
+      this.recordProviderSuccess(this.heliusUrl);
+      return lamports / 1e9;
+    } catch (err) {
+      this.recordProviderFailure(this.heliusUrl, err);
+      throw err;
+    }
+  }
+
+  /**
+   * Dedicated Helius simulation gate. Must succeed before any live broadcast.
+   */
+  public async simulateTransaction(
+    tx: VersionedTransaction
+  ): Promise<SimulatedTransactionResponse> {
+    await this.heliusGate.acquire();
+    try {
+      const response = await this.heliusConnection.simulateTransaction(tx, {
+        sigVerify: false,
+        replaceRecentBlockhash: true,
+        commitment: "confirmed",
+      });
+      this.recordProviderSuccess(this.heliusUrl);
+      return response.value;
+    } catch (err) {
+      this.recordProviderFailure(this.heliusUrl, err);
+      throw err;
+    }
+  }
+
+  /**
+   * Dedicated Helius transaction sender with confirmation.
+   */
+  public async sendAndConfirmTransaction(
+    tx: VersionedTransaction,
+    blockhashInfo: { blockhash: string; lastValidBlockHeight: number }
+  ): Promise<string> {
+    const signature = await this.heliusConnection.sendTransaction(tx, {
+      skipPreflight: true, // Already passed mandatory simulateTransaction gate
+      maxRetries: 2,
+      preflightCommitment: "confirmed",
+    });
+
+    const confirmation = await this.heliusConnection.confirmTransaction(
+      {
+        signature,
+        blockhash: blockhashInfo.blockhash,
+        lastValidBlockHeight: blockhashInfo.lastValidBlockHeight,
+      },
+      "confirmed"
+    );
+
+    if (confirmation.value.err) {
+      throw new Error(
+        `Transaction ${signature} failed on-chain: ${JSON.stringify(confirmation.value.err)}`
+      );
+    }
+
+    return signature;
+  }
+
+  /**
+   * Paginated Helius getProgramAccountsV2 helper (limit=2500, loops until paginationKey is null).
+   * Supports changedSinceSlot for incremental background refreshes without triggering 429s or
+   * Helius "Request deprioritized" errors on large program state scans.
+   */
+  public async getProgramAccountsV2(params: {
+    programId: string;
+    filters?: Array<
+      | { dataSize: number }
+      | { memcmp: { offset: number; bytes: string; encoding?: "base58" | "base64" } }
+    >;
+    dataSlice?: { offset: number; length: number };
+    changedSinceSlot?: number;
+    limit?: number;
+    commitment?: Commitment;
+  }): Promise<{ accounts: ProgramAccountV2Item[]; slot: number }> {
+    const limit = params.limit ?? 2500;
+    const commitment = params.commitment ?? "confirmed";
+    const accounts: ProgramAccountV2Item[] = [];
+    let paginationKey: string | null = null;
+    let snapshotSlot = 0;
+
+    try {
+      await this.heliusGate.acquire();
+      snapshotSlot = await this.heliusConnection.getSlot(commitment);
+      this.recordProviderSuccess(this.heliusUrl);
+    } catch (err) {
+      this.recordProviderFailure(this.heliusUrl, err);
+      throw err;
+    }
+
+    let page = 0;
+    while (true) {
+      page += 1;
+      await this.heliusGate.acquire();
+
+      const configObj: Record<string, unknown> = {
+        encoding: "base64",
+        commitment,
+        limit,
+      };
+      if (params.filters && params.filters.length > 0) {
+        configObj.filters = params.filters;
+      }
+      if (params.dataSlice) {
+        configObj.dataSlice = params.dataSlice;
+      }
+      if (params.changedSinceSlot !== undefined && params.changedSinceSlot > 0) {
+        configObj.changedSinceSlot = params.changedSinceSlot;
+      }
+      if (paginationKey) {
+        configObj.paginationKey = paginationKey;
+      }
+
+      const body = {
+        jsonrpc: "2.0",
+        id: page,
+        method: "getProgramAccountsV2",
+        params: [params.programId, configObj],
+      };
+
+      const res = await fetch(this.heliusUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+
+      if (!res.ok) {
+        const errText = await res.text().catch(() => res.statusText);
+        const err = new Error(`getProgramAccountsV2 HTTP ${res.status}: ${errText}`);
+        this.recordProviderFailure(this.heliusUrl, err);
+        throw err;
+      }
+
+      const json = (await res.json()) as {
+        error?: { code?: number; message?: string };
+        result?:
+          | {
+              accounts?: Array<{
+                pubkey: string;
+                account: {
+                  data: [string, string] | string;
+                  lamports: number;
+                  owner: string;
+                  executable: boolean;
+                };
+              }>;
+              paginationKey?: string | null;
+            }
+          | {
+              context?: { slot?: number };
+              value?: {
+                accounts?: Array<{
+                  pubkey: string;
+                  account: {
+                    data: [string, string] | string;
+                    lamports: number;
+                    owner: string;
+                    executable: boolean;
+                  };
+                }>;
+                paginationKey?: string | null;
+              };
+            };
+      };
+
+      if (json.error) {
+        const err = new Error(
+          `getProgramAccountsV2 RPC error ${json.error.code ?? ""}: ${json.error.message ?? "unknown"}`
+        );
+        this.recordProviderFailure(this.heliusUrl, err);
+        throw err;
+      }
+
+      this.recordProviderSuccess(this.heliusUrl);
+
+      const rawResult = json.result as Record<string, unknown> | undefined;
+      const container = (rawResult && "value" in rawResult
+        ? (rawResult.value as Record<string, unknown>)
+        : rawResult) as
+        | {
+            accounts?: Array<{
+              pubkey: string;
+              account: {
+                data: [string, string] | string;
+                lamports: number;
+                owner: string;
+                executable: boolean;
+              };
+            }>;
+            paginationKey?: string | null;
+          }
+        | undefined;
+
+      const pageAccounts = container?.accounts ?? [];
+      for (const item of pageAccounts) {
+        const rawData = item.account?.data;
+        const dataBase64 = Array.isArray(rawData) ? rawData[0] : typeof rawData === "string" ? rawData : "";
+        accounts.push({
+          pubkey: item.pubkey,
+          dataBase64,
+          lamports: item.account?.lamports ?? 0,
+          owner: item.account?.owner ?? params.programId,
+          executable: Boolean(item.account?.executable),
+        });
+      }
+
+      paginationKey = container?.paginationKey ?? null;
+      if (!paginationKey || pageAccounts.length === 0) {
+        break;
+      }
+    }
+
+    return { accounts, slot: snapshotSlot };
+  }
+}
