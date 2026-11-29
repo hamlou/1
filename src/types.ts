@@ -23,6 +23,7 @@ export interface BaseCandidate {
   expectedCollateralRaw: bigint;
   expectedCollateralUsd: number;
   liquidationBonusPct: number;
+  protocolLiquidationFeePct?: number;
   detectedAtMs: number;
 }
 
@@ -47,6 +48,8 @@ export interface KaminoCandidate extends BaseCandidate {
   minCollateralReceiveAmount: BN;
   currentSlot: bigint;
   currentBlockTime: bigint;
+  kaminoLtv?: number;
+  kaminoUnhealthyLtv?: number;
 }
 
 export type LiquidationCandidate = JupiterLendCandidate | KaminoCandidate;

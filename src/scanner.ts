@@ -1271,16 +1271,17 @@ export class PositionScanner {
       for (const batch of chunks(watchlist, 100)) {
         const hydrated = await this.fetchAndHydrateObligations(state.market, batch, latestInstant);
         for (const obligation of hydrated) {
-          const bfDebt = obligation.getBorrowedMarketValueBFAdjusted().toNumber();
-          const unhealthy = obligation.getUnhealthyBorrowValue().toNumber();
-          const hf = bfDebt > 0 ? unhealthy / bfDebt : 99;
-          if (bfDebt >= this.config.minDebtUsd && (lowestHf === null || hf < lowestHf)) {
+          const ltv = obligation.noBfLoanToValue().toNumber();
+          const unhealthyLtv = obligation.liquidationLtv().toNumber();
+          const totalDebtUsd = obligation.getBorrowedMarketValue().toNumber();
+          const hf = ltv > 0 && unhealthyLtv > 0 ? unhealthyLtv / ltv : 99;
+          if (totalDebtUsd >= this.config.minDebtUsd && (lowestHf === null || hf < lowestHf)) {
             lowestHf = hf;
           }
 
           const candidate = this.evaluateKaminoObligation(state, obligation, latestInstant);
           if (!candidate) {
-            if (bfDebt < this.config.minDebtUsd * 0.5 || hf > 1.3) {
+            if (totalDebtUsd < this.config.minDebtUsd * 0.5 || hf > 1.3) {
               state.watchlistPubkeys.delete(obligation.obligationAddress);
             }
             continue;
@@ -1468,13 +1469,14 @@ export class PositionScanner {
 
       for (const ob of obligations) {
         const totalBorrowUsd = ob.getBorrowedMarketValue().toNumber();
-        const bfBorrowUsd = ob.getBorrowedMarketValueBFAdjusted().toNumber();
         if (totalBorrowUsd < this.config.minDebtUsd * 0.7 || totalBorrowUsd > this.config.maxDebtUsd * 1.4) {
           continue;
         }
-        if (bfBorrowUsd <= 0) continue;
+        const ltv = ob.noBfLoanToValue().toNumber();
+        const unhealthyLtv = ob.liquidationLtv().toNumber();
+        if (ltv <= 0 || unhealthyLtv <= 0) continue;
 
-        const hf = ob.getUnhealthyBorrowValue().toNumber() / bfBorrowUsd;
+        const hf = unhealthyLtv / ltv;
         if (hf >= HOT_WATCHLIST_HF_THRESHOLD) continue;
 
         // Only track obligations that have at least one allowlisted collateral + debt pair
@@ -1611,13 +1613,15 @@ export class PositionScanner {
     instant: LedgerInstant
   ): KaminoCandidate | null {
     const totalBorrowUsd = obligation.getBorrowedMarketValue().toNumber();
-    const bfBorrowUsd = obligation.getBorrowedMarketValueBFAdjusted().toNumber();
-    if (bfBorrowUsd <= 0) return null;
+    const ltv = obligation.noBfLoanToValue().toNumber();
+    const unhealthyLtv = obligation.liquidationLtv().toNumber();
+    if (ltv <= 0 || unhealthyLtv <= 0) return null;
 
-    const unhealthyUsd = obligation.getUnhealthyBorrowValue().toNumber();
-    const healthFactor = unhealthyUsd / bfBorrowUsd;
+    const healthFactor = unhealthyLtv / ltv;
+    const isNearLiquidation = ltv >= unhealthyLtv * 0.97;
+    const isReady = ltv >= unhealthyLtv * 1.001;
 
-    if (healthFactor >= this.config.nearLiquidationHf) return null;
+    if (!isNearLiquidation && !isReady) return null;
 
     // Enforce $50 - $1,500 target debt window
     if (totalBorrowUsd < this.config.minDebtUsd || totalBorrowUsd > this.config.maxDebtUsd) {
@@ -1654,7 +1658,8 @@ export class PositionScanner {
     if (colPriceUsd <= 0) return null;
 
     const expectedCollateralUsd = targetRepayUsd * (1 + bonusFraction);
-    const isReady = healthFactor < this.config.liquidatableHf;
+    const protocolLiquidationFeePct =
+      pair.depositReserve.state.config.protocolLiquidationFeePct ?? 0;
 
     // Skip liquidatable dust whose gross liquidation bonus cannot even clear MIN_PROFIT_USD ($0.75)
     if (isReady && expectedCollateralUsd - targetRepayUsd < this.config.minProfitUsd) {
@@ -1688,6 +1693,7 @@ export class PositionScanner {
       expectedCollateralRaw,
       expectedCollateralUsd,
       liquidationBonusPct: bonusPct,
+      protocolLiquidationFeePct,
       detectedAtMs: Date.now(),
       kaminoMarketAddress: state.marketAddress,
       kaminoMarket: state.market,
@@ -1698,6 +1704,8 @@ export class PositionScanner {
       minCollateralReceiveAmount,
       currentSlot: instant.slot,
       currentBlockTime: instant.blockTime,
+      kaminoLtv: ltv,
+      kaminoUnhealthyLtv: unhealthyLtv,
     };
   }
 }

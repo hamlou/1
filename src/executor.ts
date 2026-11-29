@@ -231,6 +231,8 @@ export class LiquidationExecutor {
   private latestEquityUsd = 0;
   private lastWalletBalanceRefreshAt = 0;
   private matchedLiquidationIxLogCount = 0;
+  private lastMismatchLogAt = new Map<string, number>();
+  private firstProfitableSimAlertSent = false;
   private readonly paperStatsPath = path.resolve("data", "paper-stats.json");
   private paperStats: PaperModeStats;
   private lastAssemblySkipReason = "other";
@@ -840,6 +842,30 @@ export class LiquidationExecutor {
     await this.enforceKillSwitch(`pre-execution (${candidate.targetId})`);
     const solUsd = await this.refreshSolUsdPrice();
 
+    // B) Local pre-check BEFORE any Jupiter quote or simulation
+    const grossBonusUsd = candidate.expectedCollateralUsd - candidate.repayUsd;
+    const protocolFeeUsd =
+      (candidate.repayUsd * (candidate.protocolLiquidationFeePct ?? 0)) / 100;
+    const flashFeeUsd = 0; // Jupiter Lend flashloan fee = 0%
+    const estSwapCostUsd =
+      candidate.debtMint === candidate.collateralMint
+        ? 0
+        : candidate.expectedCollateralUsd * 0.0005;
+    const estTipLamports = Math.max(
+      MIN_JITO_TIP_LAMPORTS,
+      Math.ceil(this.latestJitoP50Lamports * 1.15)
+    );
+    const estTipUsd = (estTipLamports / 1e9) * solUsd;
+    const estNetPreCheckUsd =
+      grossBonusUsd - protocolFeeUsd - flashFeeUsd - estSwapCostUsd - estTipUsd;
+    if (estNetPreCheckUsd < this.config.minProfitUsd) {
+      if (this.config.dryRun) {
+        this.paperStats.skippedUnprofitableOrReverted += 1;
+        this.recordTargetFailure(candidate.targetId, "local_precheck_below_min", now);
+      }
+      return true;
+    }
+
     try {
       // Pass 1: Assemble single-tx atomic bundle (with profit-funded Jito tip + jitodontfront)
       // using initial compute unit ceiling to measure exact unitsConsumed.
@@ -864,6 +890,7 @@ export class LiquidationExecutor {
       const sim1 = await this.rpcManager.simulateTransaction(pass1.tx);
       if (sim1.err) {
         const logsTail = (sim1.logs ?? []).slice(-6).join(" | ");
+        this.logScannerMismatchIfNeeded(candidate, logsTail, now);
         console.warn(
           `[Executor] Simulation reverted for ${candidate.targetId}: ${JSON.stringify(sim1.err)} | logs: ${logsTail}`
         );
@@ -936,6 +963,7 @@ export class LiquidationExecutor {
       const sim2 = sim2Res.value;
       if (sim2.err) {
         const logsTail = (sim2.logs ?? []).slice(-6).join(" | ");
+        this.logScannerMismatchIfNeeded(candidate, logsTail, now);
         console.warn(
           `[Executor] Final CU-tuned simulation reverted for ${candidate.targetId}: ${JSON.stringify(sim2.err)} | logs: ${logsTail}`
         );
@@ -969,6 +997,15 @@ export class LiquidationExecutor {
         console.log(
           `[Executor] PAPER SIM PASSED #${this.paperStats.rawPassingSims} (${candidate.targetId}): +$${netProfitAfterTipUsd.toFixed(4)} net | detectedSlot=${detectedSlot} readySlot=${readySlot} CU=${tightCuLimit} | Verifying race in 4s...`
         );
+
+        if (!this.firstProfitableSimAlertSent) {
+          this.firstProfitableSimAlertSent = true;
+          await this.notifier.send("SIMULATION", "First Profitable Simulation Passed", [
+            `Target: ${candidate.targetId}`,
+            `Repay: $${candidate.repayUsd.toFixed(2)}`,
+            `Net Profit: $${netProfitAfterTipUsd.toFixed(4)}`,
+          ]);
+        }
 
         this.scheduleHonestPaperVerification({
           protocol: candidate.protocol,
@@ -1134,6 +1171,22 @@ export class LiquidationExecutor {
     }
 
     this.savePaperStats();
+  }
+
+  private logScannerMismatchIfNeeded(
+    candidate: LiquidationCandidate,
+    logsTail: string,
+    now: number
+  ): void {
+    if (candidate.protocol !== "Kamino" || !logsTail.includes("ObligationHealthy")) {
+      return;
+    }
+    const lastLog = this.lastMismatchLogAt.get(candidate.targetId) ?? 0;
+    if (now - lastLog < 3_600_000) return;
+    this.lastMismatchLogAt.set(candidate.targetId, now);
+    console.warn(
+      `SCANNER MISMATCH ${candidate.targetId} LTV=${(candidate.kaminoLtv ?? 0).toFixed(6)} unhealthyLTV=${(candidate.kaminoUnhealthyLtv ?? 0).toFixed(6)}`
+    );
   }
 
   private extractSimRevertReason(logs: string[] | null | undefined, err: unknown): string {
