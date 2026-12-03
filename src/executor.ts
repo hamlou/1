@@ -30,6 +30,7 @@ import {
 import BN from "bn.js";
 import bs58 from "bs58";
 import {
+  ALLOWED_TOKENS,
   BotConfig,
   JITO_TIP_ACCOUNTS,
   KAMINO_ALTCOINS_MARKET,
@@ -210,6 +211,13 @@ export class LiquidationExecutor {
   private jupCoreLuts: PublicKey[] = [];
   private jupLutsLoadedAt = 0;
   private existingAtaCache = new Set<string>();
+  private cachedBlockhash: {
+    blockhash: string;
+    lastValidBlockHeight: number;
+    fetchedAtMs: number;
+  } | null = null;
+  private blockhashTimer: ReturnType<typeof setInterval> | null = null;
+  private protocolCuCache = new Map<string, number>();
   private latestJitoP50Lamports = MIN_JITO_TIP_LAMPORTS;
   private tipStreamWs: WebSocket | null = null;
   private tipStreamStopped = false;
@@ -386,13 +394,27 @@ export class LiquidationExecutor {
       );
     }
 
-    await this.seedJitoTipFloor();
+    await Promise.all([
+      this.seedJitoTipFloor(),
+      this.refreshBlockhashCache(),
+      this.prewarmAllowedAtas(),
+    ]);
+    if (!this.blockhashTimer) {
+      this.blockhashTimer = setInterval(() => {
+        void this.refreshBlockhashCache();
+      }, 15_000);
+      this.blockhashTimer.unref?.();
+    }
     this.connectJitoTipStream();
   }
 
   public stop(): void {
     this.tipStreamStopped = true;
     this.tipStreamConnected = false;
+    if (this.blockhashTimer) {
+      clearInterval(this.blockhashTimer);
+      this.blockhashTimer = null;
+    }
     if (this.tipStreamWs) {
       try {
         this.tipStreamWs.close();
@@ -400,6 +422,56 @@ export class LiquidationExecutor {
         // Ignore close errors
       }
       this.tipStreamWs = null;
+    }
+  }
+
+  private async refreshBlockhashCache(): Promise<void> {
+    try {
+      const info = await this.rpcManager.getLatestBlockhash("confirmed");
+      this.cachedBlockhash = {
+        blockhash: info.blockhash,
+        lastValidBlockHeight: info.lastValidBlockHeight,
+        fetchedAtMs: Date.now(),
+      };
+    } catch {
+      // Keep previous cached blockhash if still fresh; hot path falls back to RPC if stale
+    }
+  }
+
+  private async getFastBlockhash(): Promise<{ blockhash: string; lastValidBlockHeight: number }> {
+    if (this.cachedBlockhash && Date.now() - this.cachedBlockhash.fetchedAtMs < 25_000) {
+      return {
+        blockhash: this.cachedBlockhash.blockhash,
+        lastValidBlockHeight: this.cachedBlockhash.lastValidBlockHeight,
+      };
+    }
+    const fresh = await this.rpcManager.getLatestBlockhash("confirmed");
+    this.cachedBlockhash = {
+      blockhash: fresh.blockhash,
+      lastValidBlockHeight: fresh.lastValidBlockHeight,
+      fetchedAtMs: Date.now(),
+    };
+    return fresh;
+  }
+
+  private async prewarmAllowedAtas(): Promise<void> {
+    const owner = this.getActiveSignerPubkey();
+    const mints = Object.values(ALLOWED_TOKENS).map((t) => new PublicKey(t.mint));
+    const atas = mints.map((m) => getAssociatedTokenAddressSync(m, owner));
+    try {
+      const infos = await this.rpcManager.withReadConnection("prewarmAtas", (conn) =>
+        conn.getMultipleAccountsInfo(atas, "confirmed")
+      );
+      let found = 0;
+      infos.forEach((info, idx) => {
+        if (info) {
+          this.existingAtaCache.add(atas[idx].toBase58());
+          found += 1;
+        }
+      });
+      console.log(`[Boot] Pre-warmed ATA cache: ${found}/${atas.length} allowlisted ATAs exist.`);
+    } catch {
+      // Non-fatal; ensureAtaExistsIfNeeded will check on demand
     }
   }
 
@@ -486,8 +558,9 @@ export class LiquidationExecutor {
         ? Math.ceil(((netProfitBeforeTipUsd * (recommendedBps / 10_000)) / solUsd) * 1e9)
         : 0;
 
-    // Ensure post-tip profit remains >= minProfitUsd AND tip <= 25% of simulated net profit
-    const maxProfitCapLamports = Math.floor(((netProfitBeforeTipUsd * 0.25) / solUsd) * 1e9);
+    // Ensure post-tip profit remains >= minProfitUsd AND tip <= profitFundedTipCapPct (default 80%) when profit-funded
+    const tipCapFraction = profitFunded ? this.config.profitFundedTipCapPct : 0.25;
+    const maxProfitCapLamports = Math.floor(((netProfitBeforeTipUsd * tipCapFraction) / solUsd) * 1e9);
     const reserveMinProfitCapLamports = Math.floor(
       ((Math.max(0, netProfitBeforeTipUsd - this.config.minProfitUsd)) / solUsd) * 1e9
     );
@@ -881,18 +954,24 @@ export class LiquidationExecutor {
       this.trackUniqueTargetAndStaleness(candidate.targetId, marketKey, now);
     }
 
-    await this.enforceKillSwitch(`pre-execution (${candidate.targetId})`);
+    // Hot path: skip blocking pre-trade kill-switch RPCs (enforced on 3s heartbeat + post-trade)
     const solUsd = await this.refreshSolUsdPrice();
 
     try {
-      // Pass 1: Assemble single-tx atomic bundle (with profit-funded Jito tip + jitodontfront)
-      // using initial compute unit ceiling to measure exact unitsConsumed.
-      const pass1 = await this.assembleAtomicTransaction(
+      // Single-Pass Atomic Assembly using cached protocol CU (eliminates Pass 2 latency)
+      const cuCacheKey = `${candidate.protocol}:${marketKey}`;
+      const defaultCu = candidate.protocol === "JupiterLend" ? 500_000 : 700_000;
+      const targetCuLimit = Math.min(
+        this.config.computeUnitLimit,
+        this.protocolCuCache.get(cuCacheKey) ?? defaultCu
+      );
+
+      const built = await this.assembleAtomicTransaction(
         candidate,
         solUsd,
-        this.config.computeUnitLimit
+        targetCuLimit
       );
-      if (!pass1) {
+      if (!built) {
         if (this.config.dryRun) {
           if (this.lastAssemblySkipReason === "over_1232") {
             this.paperStats.skippedOver1232Bytes += 1;
@@ -910,19 +989,20 @@ export class LiquidationExecutor {
         return true;
       }
 
-      // Mandatory Pre-Flight Simulation #1 (measures exact unitsConsumed)
-      const sim1 = await this.rpcManager.simulateTransaction(pass1.tx);
-      if (sim1.err) {
-        const logsTail = (sim1.logs ?? []).slice(-6).join(" | ");
+      // Single Mandatory Pre-Flight Simulation (returns unitsConsumed + context slot)
+      const simRes = await this.rpcManager.simulateTransactionWithSlot(built.tx);
+      const sim = simRes.value;
+      if (sim.err) {
+        const logsTail = (sim.logs ?? []).slice(-6).join(" | ");
         this.logScannerMismatchIfNeeded(candidate, logsTail, now);
         console.warn(
-          `[Executor] Simulation reverted for ${candidate.targetId}: ${JSON.stringify(sim1.err)} | logs: ${logsTail}`
+          `[Executor] Simulation reverted for ${candidate.targetId}: ${JSON.stringify(sim.err)} | logs: ${logsTail}`
         );
         if (this.config.dryRun) {
           this.paperStats.skippedUnprofitableOrReverted += 1;
           this.recordTargetFailure(
             candidate.targetId,
-            this.extractSimRevertReason(sim1.logs, sim1.err),
+            this.extractSimRevertReason(sim.logs, sim.err),
             now,
             currentLtv,
             estNetPreCheckUsd
@@ -931,19 +1011,20 @@ export class LiquidationExecutor {
         return true;
       }
 
-      const rawUnitsConsumed = sim1.unitsConsumed ?? this.config.computeUnitLimit;
-      const tightCuLimit = Math.min(
+      const rawUnitsConsumed = sim.unitsConsumed ?? targetCuLimit;
+      const learnedCuLimit = Math.min(
         1_400_000,
         Math.max(150_000, Math.ceil(rawUnitsConsumed * CU_TIGHTEN_MULTIPLIER))
       );
+      this.protocolCuCache.set(cuCacheKey, learnedCuLimit);
 
-      // Compute exact gas fee & verify net profit after tight CU + profit-funded Jito tip
+      // Compute exact gas fee & verify net profit after CU + profit-funded Jito tip
       const estimatedFeeLamports =
         BASE_TX_FEE_LAMPORTS +
-        Math.ceil((tightCuLimit * this.config.priorityFeeMicroLamports) / 1_000_000);
+        Math.ceil((targetCuLimit * this.config.priorityFeeMicroLamports) / 1_000_000);
       const estimatedFeeUsd = (estimatedFeeLamports / 1e9) * solUsd;
-      const netProfitAfterTipUsd = pass1.netProfitAfterTipBeforeGasUsd - estimatedFeeUsd;
-      const tipUsd = (pass1.tipLamports / 1e9) * solUsd;
+      const netProfitAfterTipUsd = built.netProfitAfterTipBeforeGasUsd - estimatedFeeUsd;
+      const tipUsd = (built.tipLamports / 1e9) * solUsd;
       const profitable = netProfitAfterTipUsd >= this.config.minProfitUsd;
 
       if (!profitable) {
@@ -971,55 +1052,8 @@ export class LiquidationExecutor {
         return true;
       }
 
-      // Pass 2: Rebuild transaction with tightened ComputeUnitLimit = ceil(unitsConsumed * 1.08)
-      // to maximize Jito tip-per-CU auction score, then re-verify via simulateTransaction.
-      const pass2 = await this.assembleAtomicTransaction(
-        candidate,
-        solUsd,
-        tightCuLimit,
-        pass1.tipLamports
-      );
-      if (!pass2) {
-        if (this.config.dryRun) {
-          if (this.lastAssemblySkipReason === "over_1232") {
-            this.paperStats.skippedOver1232Bytes += 1;
-          } else {
-            this.paperStats.skippedUnprofitableOrReverted += 1;
-          }
-          this.recordTargetFailure(
-            candidate.targetId,
-            this.lastAssemblySkipReason,
-            now,
-            currentLtv,
-            estNetPreCheckUsd
-          );
-        }
-        return true;
-      }
-
-      const sim2Res = await this.rpcManager.simulateTransactionWithSlot(pass2.tx);
-      const sim2 = sim2Res.value;
-      if (sim2.err) {
-        const logsTail = (sim2.logs ?? []).slice(-6).join(" | ");
-        this.logScannerMismatchIfNeeded(candidate, logsTail, now);
-        console.warn(
-          `[Executor] Final CU-tuned simulation reverted for ${candidate.targetId}: ${JSON.stringify(sim2.err)} | logs: ${logsTail}`
-        );
-        if (this.config.dryRun) {
-          this.paperStats.skippedUnprofitableOrReverted += 1;
-          this.recordTargetFailure(
-            candidate.targetId,
-            this.extractSimRevertReason(sim2.logs, sim2.err),
-            now,
-            currentLtv,
-            estNetPreCheckUsd
-          );
-        }
-        return true;
-      }
-
       if (this.config.dryRun) {
-        const readySlot = sim2Res.slot;
+        const readySlot = simRes.slot;
         const detectedSlot =
           candidate.protocol === "Kamino" ? Number(candidate.currentSlot) : readySlot;
         const targetAccount =
@@ -1035,7 +1069,7 @@ export class LiquidationExecutor {
         this.savePaperStats();
 
         console.log(
-          `[Executor] PAPER SIM PASSED #${this.paperStats.rawPassingSims} (${candidate.targetId}): +$${netProfitAfterTipUsd.toFixed(4)} net | detectedSlot=${detectedSlot} readySlot=${readySlot} CU=${tightCuLimit} | Verifying race in 4s...`
+          `[Executor] PAPER SIM PASSED #${this.paperStats.rawPassingSims} (${candidate.targetId}): +$${netProfitAfterTipUsd.toFixed(4)} net | detectedSlot=${detectedSlot} readySlot=${readySlot} CU=${targetCuLimit} (used ${rawUnitsConsumed}) | Verifying race in 4s...`
         );
 
         if (!this.firstProfitableSimAlertSent) {
@@ -1057,28 +1091,29 @@ export class LiquidationExecutor {
           netProfitUsd: netProfitAfterTipUsd,
           estimatedProfitUsd: netProfitAfterTipUsd + tipUsd,
           solPriceUsd: solUsd,
-          ourTipLamports: pass2.tipLamports,
+          ourTipLamports: built.tipLamports,
           detectedSlot,
           readySlot,
         });
         return true;
       }
 
-      await this.notifier.notifySimulation({
+      // Strict Jito-Only Live Execution (single-tx bundle, never falls back to RPC sendTransaction)
+      // Fire Jito bundle immediately before sending Telegram notification to save HTTP round-trip latency
+      const preBalanceSol = this.latestSolBalance;
+      const signature = await this.sendViaJitoBundle(built.tx, built.blockhashInfo, built.tipLamports);
+
+      void this.notifier.notifySimulation({
         protocol: candidate.protocol,
         targetId: candidate.targetId,
         collateralSymbol: candidate.collateralSymbol,
         debtSymbol: candidate.debtSymbol,
         repayUsd: candidate.repayUsd,
         expectedNetProfitUsd: netProfitAfterTipUsd,
-        unitsConsumed: tightCuLimit,
+        unitsConsumed: rawUnitsConsumed,
         wouldBroadcast: true,
-        reason: `CU tuned ${rawUnitsConsumed} -> ${tightCuLimit} | profit-funded tip ${pass2.tipLamports} lamports ($${tipUsd.toFixed(4)})`,
+        reason: `1-pass CU=${targetCuLimit} (used ${rawUnitsConsumed}) | profit-funded tip ${built.tipLamports} lamports ($${tipUsd.toFixed(4)})`,
       });
-
-      // Strict Jito-Only Live Execution (single-tx bundle, never falls back to RPC sendTransaction)
-      const preBalanceSol = await this.rpcManager.getWalletSolBalance(this.config.wallet.publicKey);
-      const signature = await this.sendViaJitoBundle(pass2.tx, pass2.blockhashInfo, pass2.tipLamports);
 
       if (!signature) {
         console.log(
@@ -1094,7 +1129,7 @@ export class LiquidationExecutor {
           targetAccount,
           estimatedProfitUsd: netProfitAfterTipUsd + tipUsd,
           solPriceUsd: solUsd,
-          ourTipLamports: pass2.tipLamports,
+          ourTipLamports: built.tipLamports,
         });
         return true;
       }
@@ -1648,7 +1683,7 @@ export class LiquidationExecutor {
       })
     );
 
-    const blockhashInfo = await this.rpcManager.getLatestBlockhash("confirmed");
+    const blockhashInfo = await this.getFastBlockhash();
     const debtPriceUsd =
       candidate.repayUsd / (Number(candidate.repayAmountRaw) / 10 ** candidate.debtDecimals);
     const tipUsd = (tipLamports / 1e9) * solUsd;

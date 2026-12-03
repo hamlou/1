@@ -20,7 +20,7 @@ export interface CompetitorTipRecord {
 
 const JITO_TIP_SET = new Set<string>(JITO_TIP_ACCOUNTS);
 const MAX_ROLLING_SAMPLES = 25;
-const MAX_COMPETITOR_TIP_BPS = 2500; // Hard 25% cap
+const MAX_COMPETITOR_TIP_BPS = 8000; // Hard 80% cap for profit-funded Jito auctions
 
 export class CompetitorTipTracker {
   private readonly rpcManager: RpcManager;
@@ -161,7 +161,7 @@ export class CompetitorTipTracker {
     const competitorTipUsd = (competitorTipLamports / 1e9) * params.solPriceUsd;
     const profitBaseUsd = Math.max(0.01, params.estimatedProfitUsd);
     const tipBpsOfProfit = Math.min(
-      5000,
+      9500,
       Math.max(1, Math.round((competitorTipUsd / profitBaseUsd) * 10_000))
     );
 
@@ -271,7 +271,7 @@ export class CompetitorTipTracker {
     });
 
     const movingAvgBps = weightedSum / weightTotal;
-    // Add 5% competitive beat margin while enforcing [100 bps (1%), 2500 bps (25%)]
+    // Add 5% competitive beat margin while enforcing [100 bps (1%), 8000 bps (80%)]
     return Math.min(MAX_COMPETITOR_TIP_BPS, Math.max(100, Math.ceil(movingAvgBps * 1.05)));
   }
 

@@ -7,7 +7,7 @@
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",
-    "start": "node dist/index.js",
+    "start": "node --max-old-space-size=2048 --max-semi-space-size=64 dist/index.js",
     "dev": "tsx src/index.ts"
   },
   "keywords": [

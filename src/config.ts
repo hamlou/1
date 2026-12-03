@@ -158,6 +158,8 @@ export interface BotConfig {
   jitoEndpoints: string[];
   jitoTipStreamUrl: string;
   maxJitoTipLamports: number;
+  profitFundedTipCapPct: number;
+  allowExtraMarketTokens: boolean;
   minDebtUsd: number;
   maxDebtUsd: number;
   minProfitUsd: number;
@@ -362,6 +364,22 @@ export function loadConfig(): BotConfig {
     );
   }
 
+  const profitFundedTipCapPct = parsePositiveNumber(
+    "PROFIT_FUNDED_TIP_CAP_PCT",
+    process.env.PROFIT_FUNDED_TIP_CAP_PCT,
+    0.8
+  );
+  if (profitFundedTipCapPct < 0.05 || profitFundedTipCapPct > 0.95) {
+    throw new Error(
+      `PROFIT_FUNDED_TIP_CAP_PCT (${profitFundedTipCapPct}) must be between 0.05 and 0.95.`
+    );
+  }
+
+  const allowExtraMarketTokens = parseBoolean(
+    process.env.ALLOW_EXTRA_MARKET_TOKENS,
+    dryRun
+  );
+
   const minDebtUsd = parsePositiveNumber("MIN_DEBT_USD", process.env.MIN_DEBT_USD, 50);
   const maxDebtUsd = parsePositiveNumber("MAX_DEBT_USD", process.env.MAX_DEBT_USD, 1500);
   if (minDebtUsd > maxDebtUsd) {
@@ -430,7 +448,7 @@ export function loadConfig(): BotConfig {
   }
 
   const maxExtraMarkets = Math.round(
-    parseNonNegativeNumber("MAX_EXTRA_MARKETS", process.env.MAX_EXTRA_MARKETS, 3)
+    parseNonNegativeNumber("MAX_EXTRA_MARKETS", process.env.MAX_EXTRA_MARKETS, 5)
   );
 
   const telegramBotToken = process.env.TELEGRAM_BOT_TOKEN?.trim() ?? "";
@@ -454,6 +472,8 @@ export function loadConfig(): BotConfig {
     jitoEndpoints,
     jitoTipStreamUrl,
     maxJitoTipLamports,
+    profitFundedTipCapPct,
+    allowExtraMarketTokens,
     minDebtUsd,
     maxDebtUsd,
     minProfitUsd,

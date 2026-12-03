@@ -64,12 +64,23 @@ function inferEndpointWeight(url: string): number {
   if (lower.includes("mainnet-beta.solana.com") || lower.includes("devnet.solana.com")) {
     return 1; // Public RPC gets lowest weight
   }
+  if (lower.includes("rpcfast")) return 5;
+  if (lower.includes("alchemy")) return 4;
   if (lower.includes("helius")) return 4;
-  if (lower.includes("quicknode") || lower.includes("quiknode")) return 3;
-  if (lower.includes("alchemy") || lower.includes("chainstack") || lower.includes("triton")) {
+  if (lower.includes("quicknode") || lower.includes("quiknode") || lower.includes("triton")) {
     return 3;
   }
+  if (lower.includes("chainstack") || lower.includes("ankr")) return 2;
   return 2;
+}
+
+function inferEndpointRpsCap(url: string, fallbackRps: number): number {
+  const lower = url.toLowerCase();
+  if (lower.includes("rpcfast")) return 10;
+  if (lower.includes("alchemy")) return 7;
+  if (lower.includes("chainstack")) return 4;
+  if (lower.includes("ankr")) return 5;
+  return fallbackRps;
 }
 
 function isRateLimitError(err: unknown): boolean {
@@ -213,7 +224,9 @@ export class RpcManager {
     this.readSlots = config.readRpcEndpoints.map((url) => {
       this.readGates.set(
         url,
-        url === this.heliusUrl ? this.heliusGate : new EndpointGate(perEndpointRps)
+        url === this.heliusUrl
+          ? this.heliusGate
+          : new EndpointGate(inferEndpointRpsCap(url, perEndpointRps))
       );
       const pKey = classifyProviderKey(url);
       if (pKey === "other" && !this.providerHealth.has(url)) {
@@ -271,22 +284,38 @@ export class RpcManager {
     return this.heliusConnection;
   }
 
-  private pickNextReadSlot(): ReadEndpointSlot {
+  private static readonly MULTI_ACCOUNT_BATCH_LABELS = new Set([
+    "kaminoFetchObligations",
+    "fetchALTsBatch",
+    "qualifyMints",
+    "prewarmAtas",
+    "jupLoadVaultStatesBatch",
+  ]);
+
+  private pickNextReadSlot(excludeRpcFast = false): ReadEndpointSlot {
     const now = Date.now();
     const total = this.weightedSchedule.length;
+    const hasNonRpcFast =
+      excludeRpcFast && this.readSlots.some((s) => !s.url.toLowerCase().includes("rpcfast.com"));
 
     for (let i = 0; i < total; i++) {
       const slotIndex = this.weightedSchedule[(this.scheduleCursor + i) % total];
       const slot = this.readSlots[slotIndex];
+      if (hasNonRpcFast && slot.url.toLowerCase().includes("rpcfast.com")) {
+        continue;
+      }
       if (slot.cooldownUntilMs <= now) {
         this.scheduleCursor = (this.scheduleCursor + i + 1) % total;
         return slot;
       }
     }
 
-    // All slots are in cooldown: pick the one whose cooldown expires earliest
-    let best = this.readSlots[0];
-    for (const slot of this.readSlots) {
+    // All eligible slots are in cooldown: pick the one whose cooldown expires earliest
+    const candidates = hasNonRpcFast
+      ? this.readSlots.filter((s) => !s.url.toLowerCase().includes("rpcfast.com"))
+      : this.readSlots;
+    let best = candidates[0];
+    for (const slot of candidates) {
       if (slot.cooldownUntilMs < best.cooldownUntilMs) {
         best = slot;
       }
@@ -544,8 +573,10 @@ export class RpcManager {
   ): Promise<T> {
     let lastError: unknown;
 
+    const excludeRpcFast = RpcManager.MULTI_ACCOUNT_BATCH_LABELS.has(label);
+
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      const slot = this.pickNextReadSlot();
+      const slot = this.pickNextReadSlot(excludeRpcFast);
       const now = Date.now();
       if (slot.cooldownUntilMs > now) {
         const waitMs = Math.min(5000, slot.cooldownUntilMs - now);

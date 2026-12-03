@@ -22,6 +22,7 @@ import {
 } from "@kamino-finance/klend-sdk";
 import {
   address,
+  createSolanaRpc,
   type Address,
   type Base58EncodedBytes,
   type GetProgramAccountsDatasizeFilter,
@@ -1560,9 +1561,11 @@ export class PositionScanner {
     const existing = this.kaminoMarkets.get(marketAddr);
 
     if (!existing) {
-      const market = await this.rpcManager.withReadKitRpc(
-        `kaminoLoadMarket-${marketAddr.slice(0, 6)}`,
-        (rpc) => KaminoMarket.load(rpc, address(marketAddr), DEFAULT_RECENT_SLOT_DURATION_MS)
+      const heliusKitRpc = createSolanaRpc(this.config.heliusRpcUrl);
+      const market = await KaminoMarket.load(
+        heliusKitRpc,
+        address(marketAddr),
+        DEFAULT_RECENT_SLOT_DURATION_MS
       );
       if (!market) {
         console.warn(`[Scanner:Kamino] Market not found: ${marketAddr}`);
@@ -1875,7 +1878,7 @@ export class PositionScanner {
       return;
     }
 
-    const batches = chunks(allPubkeys, 100);
+    const batches = chunks(allPubkeys, 50);
     if (!isIncremental) {
       state.totalIndexedAccounts = allPubkeys.length;
     } else if (state.totalIndexedAccounts === 0) {
@@ -1914,7 +1917,7 @@ export class PositionScanner {
         if (hf >= HOT_WATCHLIST_HF_THRESHOLD) continue;
 
         // Only track obligations that have at least one eligible collateral + debt pair
-        if (this.findBestAllowedKaminoPair(market, ob, this.config.dryRun && state.isExtraMarket)) {
+        if (this.findBestAllowedKaminoPair(market, ob, this.config.allowExtraMarketTokens && state.isExtraMarket)) {
           state.watchlistPubkeys.add(ob.obligationAddress);
         }
       }
@@ -2054,7 +2057,7 @@ export class PositionScanner {
 
     const healthFactor = unhealthyLtv / ltv;
     const isNearLiquidation = ltv >= unhealthyLtv * 0.97;
-    const isReady = ltv >= unhealthyLtv * 1.001;
+    const isReady = ltv >= unhealthyLtv;
 
     if (!isNearLiquidation && !isReady) return null;
 
@@ -2063,7 +2066,7 @@ export class PositionScanner {
       return null;
     }
 
-    const allowUnlisted = this.config.dryRun && state.isExtraMarket;
+    const allowUnlisted = this.config.allowExtraMarketTokens && state.isExtraMarket;
     const pair = this.findBestAllowedKaminoPair(state.market, obligation, allowUnlisted);
     if (!pair) return null;
 
