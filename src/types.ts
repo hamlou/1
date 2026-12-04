@@ -50,6 +50,7 @@ export interface KaminoCandidate extends BaseCandidate {
   currentBlockTime: bigint;
   kaminoLtv?: number;
   kaminoUnhealthyLtv?: number;
+  kaminoMarketName?: string;
 }
 
 export type LiquidationCandidate = JupiterLendCandidate | KaminoCandidate;

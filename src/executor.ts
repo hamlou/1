@@ -156,6 +156,10 @@ export interface PaperModeStats {
   failureHistogram: Record<string, number>;
   byMarket: Record<string, MarketBreakdownStats>;
   targetTimings: Record<string, TargetTimingRecord>;
+  lastScanCycle?: number;
+  watchedTargets?: number;
+  preStagedCount?: number;
+  nearMisses?: number;
   lastUpdatedAt: string;
 }
 
@@ -243,7 +247,9 @@ export class LiquidationExecutor {
   private matchedLiquidationIxLogCount = 0;
   private lastMismatchLogAt = new Map<string, number>();
   private firstProfitableSimAlertSent = false;
-  private readonly paperStatsPath = path.resolve("data", "paper-stats.json");
+  private readonly paperStatsPath = path.resolve(process.cwd(), "data", "paper-stats.json");
+  private paperStatsWriteInFlight = false;
+  private lastPaperHeartbeatFlushAt = 0;
   private paperStats: PaperModeStats;
   private lastAssemblySkipReason = "other";
   private onHealthEventCb:
@@ -347,6 +353,44 @@ export class LiquidationExecutor {
         "[PaperMode] Failed to persist data/paper-stats.json:",
         err instanceof Error ? err.message : String(err)
       );
+    }
+  }
+
+  private savePaperStatsAsync(): void {
+    if (this.paperStatsWriteInFlight) return;
+    this.paperStatsWriteInFlight = true;
+    this.paperStats.lastUpdatedAt = new Date().toISOString();
+    const payload = JSON.stringify(this.paperStats, null, 2);
+    void fs.promises
+      .mkdir(path.dirname(this.paperStatsPath), { recursive: true })
+      .then(() => fs.promises.writeFile(this.paperStatsPath, payload, "utf-8"))
+      .catch((err) => {
+        console.warn(
+          "[PaperMode] Failed to async-persist data/paper-stats.json:",
+          err instanceof Error ? err.message : String(err)
+        );
+      })
+      .finally(() => {
+        this.paperStatsWriteInFlight = false;
+      });
+  }
+
+  public recordScanHeartbeat(info: {
+    totalScans: number;
+    watchedTargets: number;
+    preStagedCount: number;
+    nearMisses?: number;
+  }): void {
+    this.paperStats.lastScanCycle = info.totalScans;
+    this.paperStats.watchedTargets = info.watchedTargets;
+    this.paperStats.preStagedCount = info.preStagedCount;
+    if (typeof info.nearMisses === "number") {
+      this.paperStats.nearMisses = info.nearMisses;
+    }
+    const now = Date.now();
+    if (now - this.lastPaperHeartbeatFlushAt >= 30_000) {
+      this.lastPaperHeartbeatFlushAt = now;
+      this.savePaperStatsAsync();
     }
   }
 
@@ -538,18 +582,20 @@ export class LiquidationExecutor {
   }
 
   /**
-   * Computes dynamic Jito tip:
-   * max(10,000 lamports, 1.15x 50th-percentile floor), capped at 25% of simulated net profit.
-   * When profitFunded is true (unwrapped from seized SOL inside the same tx), the $1 wallet cap is lifted
-   * so $500-$1,500 liquidations can bid up to 25% of simulated net profit without InsufficientFunds.
+   * Computes dynamic competition-aware Jito tip:
+   * - Uncontested niche markets (Figure, Maple, JupiterLend, extra markets) with no race misses
+   *   bid a minimal base tip (~1.05x P50 floor, capped at 25% of profit) to maximize net profit.
+   * - Crowded markets or large gross-profit opportunities scale up toward profitFundedTipCapPct (80%)
+   *   while always preserving >= minProfitUsd net after gas + tip.
    */
   public computeJitoTipLamports(
     netProfitBeforeTipUsd: number,
     solUsd: number,
-    profitFunded = true
+    profitFunded = true,
+    options?: { isNicheMarket?: boolean; protocol?: "Kamino" | "JupiterLend" }
   ): number | null {
     if (netProfitBeforeTipUsd <= 0 || solUsd <= 0) return null;
-    const p50WithMultiplier = Math.ceil(this.latestJitoP50Lamports * 1.15);
+    const isNiche = options?.isNicheMarket ?? false;
 
     // Incorporate competitor moving-average winning tip bps if historical race misses exist
     const recommendedBps = this.tipTracker.getRecommendedTipBps(netProfitBeforeTipUsd);
@@ -558,8 +604,21 @@ export class LiquidationExecutor {
         ? Math.ceil(((netProfitBeforeTipUsd * (recommendedBps / 10_000)) / solUsd) * 1e9)
         : 0;
 
-    // Ensure post-tip profit remains >= minProfitUsd AND tip <= profitFundedTipCapPct (default 80%) when profit-funded
-    const tipCapFraction = profitFunded ? this.config.profitFundedTipCapPct : 0.25;
+    // Scale tip cap dynamically: keep minimal cap (25%-35%) on uncontested niche/small wins,
+    // and only scale up toward profitFundedTipCapPct (0.80) when gross profit is large enough
+    // to clear a meaningful net minimum after gas + tip.
+    const highUpsideThresholdUsd = Math.max(this.config.minProfitUsd * 3, 2.5);
+    let tipCapFraction: number;
+    if (!profitFunded) {
+      tipCapFraction = 0.25;
+    } else if (isNiche && competitorMatchedLamports === 0 && netProfitBeforeTipUsd < highUpsideThresholdUsd) {
+      tipCapFraction = 0.25;
+    } else if (netProfitBeforeTipUsd < highUpsideThresholdUsd) {
+      tipCapFraction = Math.min(this.config.profitFundedTipCapPct, 0.45);
+    } else {
+      tipCapFraction = this.config.profitFundedTipCapPct;
+    }
+
     const maxProfitCapLamports = Math.floor(((netProfitBeforeTipUsd * tipCapFraction) / solUsd) * 1e9);
     const reserveMinProfitCapLamports = Math.floor(
       ((Math.max(0, netProfitBeforeTipUsd - this.config.minProfitUsd)) / solUsd) * 1e9
@@ -570,6 +629,8 @@ export class LiquidationExecutor {
       return null;
     }
 
+    const baseFloorMultiplier = isNiche && competitorMatchedLamports === 0 ? 1.05 : 1.15;
+    const p50WithMultiplier = Math.ceil(this.latestJitoP50Lamports * baseFloorMultiplier);
     const desiredBid = Math.max(MIN_JITO_TIP_LAMPORTS, p50WithMultiplier, competitorMatchedLamports);
     return Math.min(desiredBid, effectiveMaxCap);
   }
@@ -1646,9 +1707,15 @@ export class LiquidationExecutor {
         1e9) *
       solUsd;
     const estProfitBeforeTipUsd = Math.max(0, estimatedGrossBonusUsd - maxPossibleFeeUsd);
+    const isNicheMarket =
+      candidate.protocol === "JupiterLend" ||
+      (candidate.protocol === "Kamino" && Boolean(candidate.kaminoMarketName));
     const tipLamports =
       forcedTipLamports ??
-      this.computeJitoTipLamports(estProfitBeforeTipUsd, solUsd, isProfitFundedTip);
+      this.computeJitoTipLamports(estProfitBeforeTipUsd, solUsd, isProfitFundedTip, {
+        isNicheMarket,
+        protocol: candidate.protocol,
+      });
 
     if (tipLamports === null) {
       this.lastAssemblySkipReason = "bonus_below_min";

@@ -1,4 +1,5 @@
 import { ALLOWED_TOKENS, loadConfig } from "./config.js";
+import { DexArbScanner } from "./dex-arb.js";
 import { LiquidationExecutor } from "./executor.js";
 import { TelegramNotifier } from "./notifier.js";
 import { RpcManager } from "./rpc-manager.js";
@@ -65,6 +66,7 @@ async function main(): Promise<void> {
   const startedAtMs = Date.now();
   const scanner = new PositionScanner(config, rpcManager);
   const executor = new LiquidationExecutor(config, rpcManager, notifier, startingSolBalance);
+  const dexArbScanner = new DexArbScanner(config, rpcManager, executor);
 
   let running = true;
   let scannerPaused = false;
@@ -137,6 +139,16 @@ async function main(): Promise<void> {
       await executor.enforceKillSwitch(`heartbeat-cycle-${cycle}`);
 
       const summary = await scanner.scanAll();
+
+      // Persist periodic scan heartbeat stats (lastUpdatedAt, watched targets, near-misses) to paper-stats.json
+      executor.recordScanHeartbeat({
+        totalScans: cycle,
+        watchedTargets: summary.jupiterVaultsScanned + summary.kaminoObligationsTracked,
+        preStagedCount: summary.preStaged.length,
+      });
+
+      // Non-blocking optional DEX spread scanner hook (disabled by default via DEX_ARB_ENABLED=false)
+      dexArbScanner.tick();
 
       // Pre-warm ALTs for near-liquidation (< 1.02 HF) candidates so execution is instant
       if (summary.preStaged.length > 0) {

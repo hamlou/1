@@ -57,7 +57,7 @@ const KAMINO_MARKET_REFRESH_INTERVAL_MS = 45_000; // Refresh Kamino reserve pric
 const JUPITER_ORACLE_CACHE_MS = 30_000; // Refresh healthy vault oracles every 30s (3s if HF < 1.05)
 const JUPITER_PRICE_CACHE_TTL_MS = 60_000;
 const HOT_WATCHLIST_HF_THRESHOLD = 1 / 0.95; // Within 5% of liquidation threshold
-const HOT_EVAL_DEBOUNCE_MS = 300;
+const HOT_EVAL_DEBOUNCE_MS = 1500;
 const ACCRUAL_WATCH_MIN_HF = 1.0;
 const ACCRUAL_WATCH_MAX_HF = 1.0015;
 const ACCRUAL_SNIPER_INTERVAL_MS = 500;
@@ -113,6 +113,65 @@ function chunks<T>(items: T[], size: number): T[][] {
   return out;
 }
 
+const STABLE_SYMBOLS = new Set([
+  "USDC",
+  "USDT",
+  "CASH",
+  "USDS",
+  "PYUSD",
+  "FDUSD",
+  "USDG",
+  "SYRUPUSDC",
+  "SUSDAI",
+  "EHYUSD",
+  "REUSD",
+  "UXD",
+  "USD*",
+  "EURC",
+]);
+
+function isStableSymbol(symbol: string): boolean {
+  const norm = symbol.trim().toUpperCase();
+  return STABLE_SYMBOLS.has(norm) || norm.includes("USD");
+}
+
+function isStableLoopPair(collateralSymbol: string, debtSymbol: string): boolean {
+  return isStableSymbol(collateralSymbol) && isStableSymbol(debtSymbol);
+}
+
+function getNicheMarketPriorityScore(marketName: string): number {
+  const lower = marketName.toLowerCase();
+  if (lower.includes("figure") || lower.includes("maple")) return 300;
+  if (lower.includes("jlp") || lower.includes("altcoin")) return 200;
+  if (lower.includes("main")) return 100;
+  return 50;
+}
+
+function getCandidatePriorityScore(c: LiquidationCandidate): number {
+  let score = 0;
+  if (c.protocol === "JupiterLend") score += 250;
+  if (c.protocol === "Kamino" && c.kaminoMarketName) {
+    score += getNicheMarketPriorityScore(c.kaminoMarketName);
+  }
+  if (!isStableLoopPair(c.collateralSymbol, c.debtSymbol)) {
+    score += 150;
+  }
+  const estBonusUsd = Math.max(0, c.expectedCollateralUsd - c.repayUsd);
+  score += Math.min(100, estBonusUsd * 5);
+  return score;
+}
+
+// Pyth Hermes price feed IDs for major Solana collateral/debt assets (fallback when Helius WS is down)
+const PYTH_HERMES_FEEDS: ReadonlyArray<{ symbol: string; feedId: string }> = [
+  { symbol: "SOL", feedId: "ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d" },
+  { symbol: "BTC", feedId: "e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43" },
+  { symbol: "ETH", feedId: "ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace" },
+  { symbol: "JLP", feedId: "c811abc82b4bad1f9bd711a2773ccaa935b03ecef974236942cec5e0eb845a3a" },
+  { symbol: "JUP", feedId: "0a0408d619e9380abad35060f9192039ed5042fa6f82301d0e48bb52be830996" },
+  { symbol: "BONK", feedId: "72b021217ca3fe68922a19aaf990109cb9d84e9ad004b4d2025ad6f529314419" },
+  { symbol: "WIF", feedId: "4ca4beeca86f0d164160323817a4e42b10010a724c2217c6ee41b54cd4cc61fc" },
+];
+
 export class PositionScanner {
   private readonly config: BotConfig;
   private readonly rpcManager: RpcManager;
@@ -130,25 +189,36 @@ export class PositionScanner {
 
   private kaminoMarkets = new Map<string, KaminoMarketState>();
   private kaminoDiscoveryInFlight = false;
+  private hotReevalInFlight = false;
+  private readonly hotMarketReloadInFlight = new Set<string>();
   private extraKaminoMarketAddresses: string[] = [];
   private extraKaminoMarketNames = new Map<string, string>();
   private extraKaminoStaggerMs = new Map<string, number>();
   private rpcMarketMetricsTimer: ReturnType<typeof setInterval> | null = null;
 
-  // Hot Pyth/Oracle WebSocket state for PRE_STAGED (HF < 1.02) accounts
+  // Hot Pyth/Oracle & Obligation WebSocket state for PRE_STAGED (HF < 1.025) accounts
   private hotWs: WebSocket | null = null;
   private hotWsStopped = true;
   private hotWsConnected = false;
   private hotWsDisconnectedSinceMs = 0;
   private hotWsReqId = 1;
   private hotWsPingTimer: ReturnType<typeof setInterval> | null = null;
+  private hotWsConnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private hotWsLastActivityMs = 0;
+  private hotWsSlotReqId: number | null = null;
+  private hotWsSlotSubId: number | null = null;
   private hotWsReconnectAttempts = 0;
   private hotWsOutageAlerted = false;
+  private hermesFallbackTimer: ReturnType<typeof setInterval> | null = null;
+  private hermesFallbackActive = false;
+  private hermesLastPrices = new Map<string, number>();
   private jupStartupPrinted = false;
-  private pendingSubRequests = new Map<number, string>(); // rpcReqId -> oraclePubkey
+  private pendingSubRequests = new Map<number, { pubkey: string; kind: "oracle" | "account" }>();
   private subscribedOracles = new Map<string, number>(); // oraclePubkey -> subscriptionId
-  private subIdToOracle = new Map<number, string>(); // subscriptionId -> oraclePubkey
+  private subscribedAccounts = new Map<string, number>(); // obligation/vault pubkey -> subscriptionId
+  private subIdToHotTarget = new Map<number, { pubkey: string; kind: "oracle" | "account" }>();
   private preStagedByOracle = new Map<string, LiquidationCandidate[]>();
+  private preStagedByAccount = new Map<string, LiquidationCandidate[]>();
   private hotEvalDebounce = new Map<string, number>();
   private onHotLiquidationCb: ((candidate: LiquidationCandidate) => Promise<void>) | null = null;
 
@@ -433,7 +503,11 @@ export class PositionScanner {
       }
     }
 
-    qualified.sort((a, b) => b.borrowTvlUsd - a.borrowTvlUsd);
+    qualified.sort((a, b) => {
+      const pDiff = getNicheMarketPriorityScore(b.name) - getNicheMarketPriorityScore(a.name);
+      if (pDiff !== 0) return pDiff;
+      return b.borrowTvlUsd - a.borrowTvlUsd;
+    });
     const enabled = qualified.slice(0, this.config.maxExtraMarkets);
     for (const extra of qualified.slice(this.config.maxExtraMarkets)) {
       rejected.push({
@@ -473,8 +547,12 @@ export class PositionScanner {
     this.hotWsConnected = false;
     this.onHotLiquidationCb = null;
     this.subscribedOracles.clear();
-    this.subIdToOracle.clear();
+    this.subscribedAccounts.clear();
+    this.subIdToHotTarget.clear();
     this.pendingSubRequests.clear();
+    this.hotWsSlotReqId = null;
+    this.hotWsSlotSubId = null;
+    this.stopHermesFallback();
     if (this.accrualTimer) {
       clearInterval(this.accrualTimer);
       this.accrualTimer = null;
@@ -484,6 +562,10 @@ export class PositionScanner {
       this.rpcMarketMetricsTimer = null;
     }
     this.accrualWatchlist.clear();
+    if (this.hotWsConnectTimer) {
+      clearTimeout(this.hotWsConnectTimer);
+      this.hotWsConnectTimer = null;
+    }
     if (this.hotWsPingTimer) {
       clearInterval(this.hotWsPingTimer);
       this.hotWsPingTimer = null;
@@ -498,42 +580,114 @@ export class PositionScanner {
     }
   }
 
+  private scheduleHotWsReconnect(): void {
+    if (this.hotWsStopped) return;
+    if (
+      this.hotWsDisconnectedSinceMs > 0 &&
+      Date.now() - this.hotWsDisconnectedSinceMs >= 15_000
+    ) {
+      this.startHermesFallback();
+    }
+    const delayMs = Math.min(30_000, 1000 * Math.pow(2, this.hotWsReconnectAttempts++));
+    setTimeout(() => this.connectHotWs(), delayMs);
+  }
+
   private connectHotWs(): void {
     if (this.hotWsStopped) return;
+    if (this.hotWsConnectTimer) {
+      clearTimeout(this.hotWsConnectTimer);
+      this.hotWsConnectTimer = null;
+    }
     try {
       const ws = new WebSocket(this.config.heliusWsUrl);
       this.hotWs = ws;
+      let settled = false;
+
+      // Guard against half-open/stalled CONNECTING handshakes
+      this.hotWsConnectTimer = setTimeout(() => {
+        if (!settled && this.hotWs === ws && !this.hotWsConnected) {
+          console.warn("[HotWS] Helius WebSocket connect timeout (15s); closing and retrying.");
+          try {
+            ws.close();
+          } catch {
+            // Ignore close error
+          }
+        }
+      }, 15_000);
 
       ws.addEventListener("open", () => {
+        settled = true;
+        if (this.hotWsConnectTimer) {
+          clearTimeout(this.hotWsConnectTimer);
+          this.hotWsConnectTimer = null;
+        }
         this.hotWsConnected = true;
         this.hotWsDisconnectedSinceMs = 0;
         this.hotWsReconnectAttempts = 0;
         this.hotWsOutageAlerted = false;
-        console.log("[HotWS] Connected to Helius WebSocket for PRE_STAGED oracle triggers.");
+        this.hotWsLastActivityMs = Date.now();
+        this.stopHermesFallback();
+        console.log("[HotWS] Connected to Helius WebSocket for PRE_STAGED oracle & obligation triggers.");
+
+        // Subscribe to slotSubscribe as a native Solana WS heartbeat so Helius never drops idle sockets
+        this.hotWsSlotReqId = this.hotWsReqId++;
+        try {
+          ws.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: this.hotWsSlotReqId,
+              method: "slotSubscribe",
+            })
+          );
+        } catch {
+          // Ignore send errors
+        }
+
         if (this.hotWsPingTimer) clearInterval(this.hotWsPingTimer);
         this.hotWsPingTimer = setInterval(() => {
-          if (this.hotWs && this.hotWsConnected) {
+          if (!this.hotWs || !this.hotWsConnected) return;
+          const silentMs = Date.now() - this.hotWsLastActivityMs;
+          if (silentMs > 45_000) {
+            console.warn(
+              `[HotWS] Zombie socket detected (no WS frames for ${Math.round(silentMs / 1000)}s); reconnecting.`
+            );
             try {
-              this.hotWs.send(
-                JSON.stringify({ jsonrpc: "2.0", id: this.hotWsReqId++, method: "getHealth" })
-              );
+              this.hotWs.close();
             } catch {
-              // Ignore ping send errors; close handler will reconnect
+              // Ignore close error
             }
+            return;
           }
-        }, 50_000);
-        // Re-subscribe any currently tracked PRE_STAGED oracles after reconnect
-        const desiredOracles = Array.from(this.preStagedByOracle.keys());
-        for (const oraclePk of desiredOracles) {
-          this.sendAccountSubscribe(oraclePk);
+          // Send lightweight getSlot keepalive every 25s
+          try {
+            this.hotWs.send(
+              JSON.stringify({ jsonrpc: "2.0", id: this.hotWsReqId++, method: "getSlot" })
+            );
+          } catch {
+            // Ignore ping send errors; close handler will reconnect
+          }
+        }, 25_000);
+
+        // Re-subscribe any currently tracked PRE_STAGED oracles & top obligations after reconnect
+        for (const oraclePk of this.preStagedByOracle.keys()) {
+          this.sendAccountSubscribe(oraclePk, "oracle");
+        }
+        for (const accountPk of this.preStagedByAccount.keys()) {
+          this.sendAccountSubscribe(accountPk, "account");
         }
       });
 
       ws.addEventListener("message", (event) => {
+        this.hotWsLastActivityMs = Date.now();
         this.handleHotWsMessage(typeof event.data === "string" ? event.data : String(event.data));
       });
 
       ws.addEventListener("close", () => {
+        settled = true;
+        if (this.hotWsConnectTimer) {
+          clearTimeout(this.hotWsConnectTimer);
+          this.hotWsConnectTimer = null;
+        }
         this.hotWsConnected = false;
         if (this.hotWsPingTimer) {
           clearInterval(this.hotWsPingTimer);
@@ -547,93 +701,196 @@ export class PositionScanner {
           console.warn("[HotWS] Disconnected from Helius WebSocket; reconnecting with backoff.");
         }
         this.hotWs = null;
+        this.hotWsSlotReqId = null;
+        this.hotWsSlotSubId = null;
         this.subscribedOracles.clear();
-        this.subIdToOracle.clear();
+        this.subscribedAccounts.clear();
+        this.subIdToHotTarget.clear();
         this.pendingSubRequests.clear();
-        if (!this.hotWsStopped) {
-          const delayMs = Math.min(30_000, 1000 * Math.pow(2, this.hotWsReconnectAttempts++));
-          setTimeout(() => this.connectHotWs(), delayMs);
-        }
+        this.scheduleHotWsReconnect();
       });
 
       ws.addEventListener("error", () => {
-        // Close event handles reconnect
+        // Ensure stalled sockets actually close so the close handler schedules reconnect
+        if (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.close();
+          } catch {
+            // Ignore
+          }
+        }
       });
     } catch {
-      if (!this.hotWsStopped) {
-        const delayMs = Math.min(30_000, 1000 * Math.pow(2, this.hotWsReconnectAttempts++));
-        setTimeout(() => this.connectHotWs(), delayMs);
+      if (this.hotWsDisconnectedSinceMs === 0) {
+        this.hotWsDisconnectedSinceMs = Date.now();
       }
+      this.scheduleHotWsReconnect();
     }
   }
 
-  private sendAccountSubscribe(oraclePubkey: string): void {
+  private startHermesFallback(): void {
+    if (this.hermesFallbackTimer || this.hotWsStopped) return;
+    this.hermesFallbackActive = true;
+    console.warn("[HotWS:Fallback] Helius WS down >15s; activating Pyth Hermes price fallback stream.");
+    const idsQuery = PYTH_HERMES_FEEDS.map((f) => `ids[]=${f.feedId}`).join("&");
+    const hermesUrl = `https://hermes.pyth.network/v2/updates/price/latest?${idsQuery}`;
+
+    this.hermesFallbackTimer = setInterval(() => {
+      if (this.hotWsConnected || this.hotWsStopped || this.lastPreStaged.length === 0) return;
+      void fetch(hermesUrl)
+        .then(async (res) => {
+          if (!res.ok) return;
+          const payload = (await res.json()) as {
+            parsed?: Array<{
+              id?: string;
+              price?: { price?: string; expo?: number };
+            }>;
+          };
+          if (!Array.isArray(payload.parsed)) return;
+          for (const item of payload.parsed) {
+            if (!item.id || !item.price?.price || typeof item.price.expo !== "number") continue;
+            const feed = PYTH_HERMES_FEEDS.find((f) => f.feedId === item.id);
+            if (!feed) continue;
+            const priceUsd = Number(item.price.price) * Math.pow(10, item.price.expo);
+            if (!Number.isFinite(priceUsd) || priceUsd <= 0) continue;
+            const prev = this.hermesLastPrices.get(feed.symbol);
+            this.hermesLastPrices.set(feed.symbol, priceUsd);
+            if (prev !== undefined && Math.abs(priceUsd - prev) / prev >= 0.0008) {
+              const affected = this.lastPreStaged.filter(
+                (c) =>
+                  c.collateralSymbol.toUpperCase().includes(feed.symbol) ||
+                  c.debtSymbol.toUpperCase().includes(feed.symbol)
+              );
+              if (affected.length > 0) {
+                void this.triggerHotReevaluation(`hermes:${feed.symbol}`, priceUsd, affected);
+              }
+            }
+          }
+        })
+        .catch(() => {
+          // Ignore transient Hermes HTTP errors
+        });
+    }, 3000);
+  }
+
+  private stopHermesFallback(): void {
+    if (this.hermesFallbackTimer) {
+      clearInterval(this.hermesFallbackTimer);
+      this.hermesFallbackTimer = null;
+    }
+    if (this.hermesFallbackActive) {
+      this.hermesFallbackActive = false;
+      console.log("[HotWS:Fallback] Helius WS restored; stopped Pyth Hermes fallback.");
+    }
+  }
+
+  private sendAccountSubscribe(pubkey: string, kind: "oracle" | "account"): void {
     if (!this.hotWs || !this.hotWsConnected) return;
-    if (this.subscribedOracles.has(oraclePubkey)) return;
-    for (const pendingPk of this.pendingSubRequests.values()) {
-      if (pendingPk === oraclePubkey) return;
+    const activeMap = kind === "oracle" ? this.subscribedOracles : this.subscribedAccounts;
+    if (activeMap.has(pubkey)) return;
+    for (const pending of this.pendingSubRequests.values()) {
+      if (pending.pubkey === pubkey && pending.kind === kind) return;
     }
 
     const id = this.hotWsReqId++;
-    this.pendingSubRequests.set(id, oraclePubkey);
-    this.hotWs.send(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        id,
-        method: "accountSubscribe",
-        params: [
-          oraclePubkey,
-          {
-            encoding: "base64",
-            commitment: "processed",
-          },
-        ],
-      })
-    );
+    this.pendingSubRequests.set(id, { pubkey, kind });
+    try {
+      this.hotWs.send(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id,
+          method: "accountSubscribe",
+          params: [
+            pubkey,
+            {
+              encoding: "base64",
+              commitment: "processed",
+            },
+          ],
+        })
+      );
+    } catch {
+      this.pendingSubRequests.delete(id);
+    }
   }
 
-  private sendAccountUnsubscribe(oraclePubkey: string): void {
+  private sendAccountUnsubscribe(pubkey: string, kind: "oracle" | "account"): void {
     if (!this.hotWs || !this.hotWsConnected) return;
-    const subId = this.subscribedOracles.get(oraclePubkey);
+    const activeMap = kind === "oracle" ? this.subscribedOracles : this.subscribedAccounts;
+    const subId = activeMap.get(pubkey);
     if (subId === undefined) return;
 
-    this.subscribedOracles.delete(oraclePubkey);
-    this.subIdToOracle.delete(subId);
+    activeMap.delete(pubkey);
+    this.subIdToHotTarget.delete(subId);
     const id = this.hotWsReqId++;
-    this.hotWs.send(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        id,
-        method: "accountUnsubscribe",
-        params: [subId],
-      })
-    );
+    try {
+      this.hotWs.send(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id,
+          method: "accountUnsubscribe",
+          params: [subId],
+        })
+      );
+    } catch {
+      // Ignore send error
+    }
   }
 
   private syncHotOracleSubscriptions(preStaged: LiquidationCandidate[]): void {
-    const nextMap = new Map<string, LiquidationCandidate[]>();
+    const nextOracleMap = new Map<string, LiquidationCandidate[]>();
+    const nextAccountMap = new Map<string, LiquidationCandidate[]>();
 
-    for (const candidate of preStaged) {
+    // Prioritize top ~15-25 pre-staged obligations (HF < 1.025) by niche/volatile priority then lowest HF
+    const hotTopCandidates = preStaged
+      .filter((c) => c.healthFactor < 1.025)
+      .sort((a, b) => {
+        const pDiff = getCandidatePriorityScore(b) - getCandidatePriorityScore(a);
+        if (pDiff !== 0) return pDiff;
+        return a.healthFactor - b.healthFactor;
+      })
+      .slice(0, this.config.hotAccountSubLimit);
+
+    for (const candidate of hotTopCandidates) {
       const oracles = this.extractOraclePubkeysForCandidate(candidate);
       for (const oraclePk of oracles) {
-        const list = nextMap.get(oraclePk) ?? [];
+        const list = nextOracleMap.get(oraclePk) ?? [];
         list.push(candidate);
-        nextMap.set(oraclePk, list);
+        nextOracleMap.set(oraclePk, list);
       }
+
+      const accountPk =
+        candidate.protocol === "Kamino"
+          ? candidate.obligation.obligationAddress.toString()
+          : candidate.vaultStatePubkey.toBase58();
+      const accList = nextAccountMap.get(accountPk) ?? [];
+      accList.push(candidate);
+      nextAccountMap.set(accountPk, accList);
     }
 
-    this.preStagedByOracle = nextMap;
+    this.preStagedByOracle = nextOracleMap;
+    this.preStagedByAccount = nextAccountMap;
     if (!this.hotWsConnected) return;
 
     for (const existingOracle of Array.from(this.subscribedOracles.keys())) {
-      if (!nextMap.has(existingOracle)) {
-        this.sendAccountUnsubscribe(existingOracle);
+      if (!nextOracleMap.has(existingOracle)) {
+        this.sendAccountUnsubscribe(existingOracle, "oracle");
+      }
+    }
+    for (const existingAcc of Array.from(this.subscribedAccounts.keys())) {
+      if (!nextAccountMap.has(existingAcc)) {
+        this.sendAccountUnsubscribe(existingAcc, "account");
       }
     }
 
-    for (const desiredOracle of nextMap.keys()) {
+    for (const desiredOracle of nextOracleMap.keys()) {
       if (!this.subscribedOracles.has(desiredOracle)) {
-        this.sendAccountSubscribe(desiredOracle);
+        this.sendAccountSubscribe(desiredOracle, "oracle");
+      }
+    }
+    for (const desiredAcc of nextAccountMap.keys()) {
+      if (!this.subscribedAccounts.has(desiredAcc)) {
+        this.sendAccountSubscribe(desiredAcc, "account");
       }
     }
   }
@@ -693,13 +950,26 @@ export class PositionScanner {
       return;
     }
 
+    // Slot heartbeat ACK
+    if (typeof msg.id === "number" && msg.id === this.hotWsSlotReqId) {
+      if (typeof msg.result === "number") {
+        this.hotWsSlotSubId = msg.result;
+      }
+      this.hotWsSlotReqId = null;
+      return;
+    }
+
     // Subscription ACK
     if (typeof msg.id === "number" && this.pendingSubRequests.has(msg.id)) {
-      const oraclePk = this.pendingSubRequests.get(msg.id)!;
+      const pending = this.pendingSubRequests.get(msg.id)!;
       this.pendingSubRequests.delete(msg.id);
       if (typeof msg.result === "number") {
-        this.subscribedOracles.set(oraclePk, msg.result);
-        this.subIdToOracle.set(msg.result, oraclePk);
+        if (pending.kind === "oracle") {
+          this.subscribedOracles.set(pending.pubkey, msg.result);
+        } else {
+          this.subscribedAccounts.set(pending.pubkey, msg.result);
+        }
+        this.subIdToHotTarget.set(msg.result, pending);
       }
       return;
     }
@@ -708,9 +978,17 @@ export class PositionScanner {
       return;
     }
 
-    const oraclePk = this.subIdToOracle.get(msg.params.subscription);
-    if (!oraclePk) return;
+    const target = this.subIdToHotTarget.get(msg.params.subscription);
+    if (!target) return;
 
+    if (target.kind === "account") {
+      const affectedAccounts = this.preStagedByAccount.get(target.pubkey);
+      if (!affectedAccounts || affectedAccounts.length === 0) return;
+      void this.triggerHotReevaluation(target.pubkey, null, affectedAccounts);
+      return;
+    }
+
+    const oraclePk = target.pubkey;
     const affected = this.preStagedByOracle.get(oraclePk);
     if (!affected || affected.length === 0) return;
 
@@ -756,42 +1034,53 @@ export class PositionScanner {
     decodedPythPrice: number | null,
     affected: LiquidationCandidate[]
   ): Promise<void> {
-    if (!this.onHotLiquidationCb) return;
-    const now = Date.now();
+    if (!this.onHotLiquidationCb || this.hotReevalInFlight) return;
+    this.hotReevalInFlight = true;
+    try {
+      const now = Date.now();
+      let evalCount = 0;
 
-    for (const staged of affected) {
-      const lastEval = this.hotEvalDebounce.get(staged.targetId) ?? 0;
-      if (now - lastEval < HOT_EVAL_DEBOUNCE_MS) continue;
-      this.hotEvalDebounce.set(staged.targetId, now);
+      for (const staged of affected) {
+        const lastEval = this.hotEvalDebounce.get(staged.targetId) ?? 0;
+        if (now - lastEval < HOT_EVAL_DEBOUNCE_MS) continue;
+        this.hotEvalDebounce.set(staged.targetId, now);
 
-      try {
-        if (staged.protocol === "Kamino" && decodedPythPrice !== null) {
-          const projectedLtv = this.computeInMemoryKaminoLtvOnOracleTick(
-            staged,
-            oraclePk,
-            decodedPythPrice
-          );
-          const unhealthyLtv = staged.kaminoUnhealthyLtv ?? 0;
-          if (projectedLtv !== null && unhealthyLtv > 0 && projectedLtv < unhealthyLtv * 0.995) {
-            continue;
+        try {
+          if (staged.protocol === "Kamino" && decodedPythPrice !== null) {
+            const projectedLtv = this.computeInMemoryKaminoLtvOnOracleTick(
+              staged,
+              oraclePk,
+              decodedPythPrice
+            );
+            const unhealthyLtv = staged.kaminoUnhealthyLtv ?? 0;
+            if (projectedLtv !== null && unhealthyLtv > 0 && projectedLtv < unhealthyLtv * 0.995) {
+              continue;
+            }
           }
-        }
 
-        const ready = await this.reevaluatePreStagedCandidate(staged);
-        if (ready) {
-          console.log(
-            `[HotWS] Instant trigger on ${oraclePk.slice(0, 8)}...${
-              decodedPythPrice !== null ? ` (Pyth=$${decodedPythPrice.toFixed(4)})` : ""
-            } -> ${ready.targetId} crossed HF=${ready.healthFactor.toFixed(4)} < ${this.config.liquidatableHf}`
+          if (evalCount > 0) {
+            await new Promise((r) => setTimeout(r, 150));
+          }
+          evalCount += 1;
+
+          const ready = await this.reevaluatePreStagedCandidate(staged);
+          if (ready) {
+            console.log(
+              `[HotWS] Instant trigger on ${oraclePk.slice(0, 8)}...${
+                decodedPythPrice !== null ? ` (Pyth=$${decodedPythPrice.toFixed(4)})` : ""
+              } -> ${ready.targetId} crossed HF=${ready.healthFactor.toFixed(4)} < ${this.config.liquidatableHf}`
+            );
+            await this.onHotLiquidationCb(ready);
+          }
+        } catch (err) {
+          console.warn(
+            `[HotWS] Re-evaluation failed for ${staged.targetId}:`,
+            err instanceof Error ? err.message : String(err)
           );
-          await this.onHotLiquidationCb(ready);
         }
-      } catch (err) {
-        console.warn(
-          `[HotWS] Re-evaluation failed for ${staged.targetId}:`,
-          err instanceof Error ? err.message : String(err)
-        );
       }
+    } finally {
+      this.hotReevalInFlight = false;
     }
   }
 
@@ -947,13 +1236,24 @@ export class PositionScanner {
       };
     }
 
-    // Kamino PRE_STAGED hot re-evaluation: reload market reserve prices + obligation
+    // Kamino PRE_STAGED hot re-evaluation: only reload reserves if > 15s stale (prevents getProgramAccounts storms)
     const state = this.kaminoMarkets.get(staged.kaminoMarketAddress);
     if (!state) return null;
 
+    const needsReload =
+      Date.now() - state.lastReloadMs > 15_000 &&
+      !this.hotMarketReloadInFlight.has(state.marketAddress);
+
     const instant = await this.rpcManager.withReadKitRpc("hotKaminoInstant", async (rpc) => {
-      await state.market.reload();
-      state.lastReloadMs = Date.now();
+      if (needsReload) {
+        this.hotMarketReloadInFlight.add(state.marketAddress);
+        try {
+          await state.market.reload();
+          state.lastReloadMs = Date.now();
+        } finally {
+          this.hotMarketReloadInFlight.delete(state.marketAddress);
+        }
+      }
       return getCurrentLedgerInstant(rpc, "confirmed");
     });
 
@@ -1595,18 +1895,42 @@ export class PositionScanner {
     }
 
     if (now - existing.lastReloadMs > KAMINO_MARKET_REFRESH_INTERVAL_MS && !existing.isDiscovering) {
-      try {
-        await this.rpcManager.withReadKitRpc(
-          `kaminoReloadMarket-${marketAddr.slice(0, 6)}`,
-          async () => {
-            await existing.market.reload();
+      let reloaded = false;
+      for (let attempt = 1; attempt <= 2 && !reloaded; attempt++) {
+        try {
+          if (existing.market.reserves.size > 0) {
+            // Targeted getMultipleAccounts on known reserve addresses (avoids deprioritized getProgramAccounts on large markets like CqAoLu)
+            await this.rpcManager.withReadKitRpc(
+              `kaminoLoadReserves-${marketAddr.slice(0, 6)}`,
+              async () => {
+                await existing.market.loadReserves();
+              }
+            );
+            reloaded = true;
+          } else {
+            // Fallback: paginated getProgramAccountsV2 for Reserve accounts belonging to this market
+            const reserveRes = await this.rpcManager.getProgramAccountsV2({
+              programId: existing.market.programId.toString(),
+              dataSlice: { offset: 0, length: 0 },
+              filters: [
+                { memcmp: { offset: 32, bytes: marketAddr, encoding: "base58" } },
+              ],
+            });
+            for (const acc of reserveRes.accounts) {
+              await existing.market.reloadSingleReserve(address(acc.pubkey));
+            }
+            reloaded = true;
           }
-        );
-      } catch (err) {
-        console.warn(
-          `[Scanner:Kamino] Market reload skipped for ${marketAddr.slice(0, 6)} (keeping cached reserves):`,
-          err instanceof Error ? err.message : String(err)
-        );
+        } catch (err) {
+          if (attempt < 2) {
+            await new Promise((r) => setTimeout(r, 750));
+          } else {
+            console.warn(
+              `[Scanner:Kamino] Market reload skipped for ${marketAddr.slice(0, 6)} (keeping cached reserves):`,
+              err instanceof Error ? err.message : String(err)
+            );
+          }
+        }
       }
       existing.lastReloadMs = now;
     }
@@ -1886,7 +2210,7 @@ export class PositionScanner {
     }
     const privatePoolCount = Math.max(1, this.rpcManager.getPrivateReadPoolSize());
     const batchDelayMs =
-      privatePoolCount === 1 ? 950 : Math.max(120, Math.floor(600 / privatePoolCount));
+      privatePoolCount === 1 ? 1000 : Math.max(350, Math.floor(1000 / privatePoolCount));
     console.log(
       `[Scanner:Kamino] ${isIncremental ? "Incremental indexing" : "Indexing"} ${allPubkeys.length} active-debt obligations in ${state.market.getName()} (${state.marketAddress.slice(0, 6)}..., ${batches.length} batches, ${batchDelayMs}ms pacing across ${privatePoolCount} private RPC(s))...`
     );
@@ -2107,7 +2431,19 @@ export class PositionScanner {
       pair.depositReserve.state.config.protocolLiquidationFeePct ?? 0;
 
     // Skip liquidatable dust whose gross liquidation bonus cannot even clear MIN_PROFIT_USD ($0.75)
-    if (isReady && expectedCollateralUsd - targetRepayUsd < this.config.minProfitUsd) {
+    const grossBonusUsd = expectedCollateralUsd - targetRepayUsd;
+    if (isReady && grossBonusUsd < this.config.minProfitUsd) {
+      return null;
+    }
+
+    // Smart pair filter: prevent low-upside same-peg stablecoin loops (USDC/USDC, syrupUSDC/CASH, syrupUSDC/USDS)
+    // from clogging the top PRE_STAGED hot WebSocket slots
+    if (
+      !isReady &&
+      this.config.filterStableLoops &&
+      isStableLoopPair(colToken.symbol, debtToken.symbol) &&
+      grossBonusUsd < this.config.stableLoopMinProfitUsd
+    ) {
       return null;
     }
 

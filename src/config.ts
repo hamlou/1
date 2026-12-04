@@ -180,6 +180,13 @@ export interface BotConfig {
   telegramChatId: string;
   enableJupiterLend: boolean;
   enableKamino: boolean;
+  filterStableLoops: boolean;
+  stableLoopMinProfitUsd: number;
+  hotAccountSubLimit: number;
+  dexArbEnabled: boolean;
+  dexArbDryRunOnly: boolean;
+  dexArbMinSpreadPct: number;
+  dexArbIntervalMs: number;
 }
 
 function parseBoolean(value: string | undefined, defaultValue: boolean): boolean {
@@ -456,6 +463,29 @@ export function loadConfig(): BotConfig {
 
   const enableJupiterLend = parseBoolean(process.env.ENABLE_JUPITER_LEND, true);
   const enableKamino = parseBoolean(process.env.ENABLE_KAMINO, true);
+  const filterStableLoops = parseBoolean(process.env.FILTER_STABLE_LOOPS, true);
+  const stableLoopMinProfitUsd = parsePositiveNumber(
+    "STABLE_LOOP_MIN_PROFIT_USD",
+    process.env.STABLE_LOOP_MIN_PROFIT_USD,
+    2.5
+  );
+  const hotAccountSubLimit = Math.min(
+    25,
+    Math.max(
+      5,
+      Math.round(parsePositiveNumber("HOT_ACCOUNT_SUB_LIMIT", process.env.HOT_ACCOUNT_SUB_LIMIT, 20))
+    )
+  );
+  const dexArbEnabled = parseBoolean(process.env.DEX_ARB_ENABLED, false);
+  const dexArbDryRunOnly = parseBoolean(process.env.DEX_ARB_DRY_RUN_ONLY, true);
+  const dexArbMinSpreadPct = parsePositiveNumber(
+    "DEX_ARB_MIN_SPREAD_PCT",
+    process.env.DEX_ARB_MIN_SPREAD_PCT,
+    0.35
+  );
+  const dexArbIntervalMs = Math.round(
+    parsePositiveNumber("DEX_ARB_INTERVAL_MS", process.env.DEX_ARB_INTERVAL_MS, 15_000)
+  );
 
   return {
     dryRun,
@@ -494,5 +524,12 @@ export function loadConfig(): BotConfig {
     telegramChatId,
     enableJupiterLend,
     enableKamino,
+    filterStableLoops,
+    stableLoopMinProfitUsd,
+    hotAccountSubLimit,
+    dexArbEnabled,
+    dexArbDryRunOnly,
+    dexArbMinSpreadPct,
+    dexArbIntervalMs,
   };
 }
