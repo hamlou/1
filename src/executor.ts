@@ -39,6 +39,10 @@ import {
   USDC_MINT,
   WSOL_MINT,
 } from "./config.js";
+import {
+  calculateNetProfitBreakdown,
+  computeProfitRetainingMaxTipUsd,
+} from "./profit.js";
 import { TelegramNotifier } from "./notifier.js";
 import { RpcManager } from "./rpc-manager.js";
 import { CompetitorTipTracker } from "./tip-tracker.js";
@@ -152,7 +156,10 @@ export interface PaperModeStats {
   skippedUnprofitableOrReverted: number;
   grossSimulatedProfitUsd: number;
   virtualJitoTipsPaidUsd: number;
+  virtualFeesPaidUsd: number;
   netPaperProfitUsd: number;
+  droppedBundlesCount: number;
+  landedRevertedCount: number;
   failureHistogram: Record<string, number>;
   byMarket: Record<string, MarketBreakdownStats>;
   targetTimings: Record<string, TargetTimingRecord>;
@@ -160,6 +167,19 @@ export interface PaperModeStats {
   watchedTargets?: number;
   preStagedCount?: number;
   nearMisses?: number;
+  lastExecutionRecord?: {
+    targetId: string;
+    status: "WIN" | "DROPPED_BUNDLE" | "LANDED_REVERTED" | "SIM_REVERTED" | "SKIPPED";
+    grossProceedsUsd: number;
+    nonTipCostsUsd: number;
+    jitoTipUsd: number;
+    netProfitUsd: number;
+    detectedSlot: number;
+    submittedSlot: number;
+    slotLag: number;
+    skipReason?: string;
+    timestamp: string;
+  };
   lastUpdatedAt: string;
 }
 
@@ -185,7 +205,10 @@ const DEFAULT_PAPER_STATS = (): PaperModeStats => ({
   skippedUnprofitableOrReverted: 0,
   grossSimulatedProfitUsd: 0,
   virtualJitoTipsPaidUsd: 0,
+  virtualFeesPaidUsd: 0,
   netPaperProfitUsd: 0,
+  droppedBundlesCount: 0,
+  landedRevertedCount: 0,
   failureHistogram: {},
   byMarket: {
     "Jupiter Lend": DEFAULT_MARKET_STATS(),
@@ -222,6 +245,9 @@ export class LiquidationExecutor {
   } | null = null;
   private blockhashTimer: ReturnType<typeof setInterval> | null = null;
   private protocolCuCache = new Map<string, number>();
+  private readonly inFlightTargets = new Set<string>();
+  private cachedDynamicPriorityFeeMicroLamports: number | null = null;
+  private dynamicPriorityFeeFetchedAt = 0;
   private latestJitoP50Lamports = MIN_JITO_TIP_LAMPORTS;
   private tipStreamWs: WebSocket | null = null;
   private tipStreamStopped = false;
@@ -333,6 +359,12 @@ export class LiquidationExecutor {
             ? parsed.targetTimings
             : {},
         byMarket: mergedByMarket,
+        droppedBundlesCount:
+          typeof parsed.droppedBundlesCount === "number" ? parsed.droppedBundlesCount : 0,
+        landedRevertedCount:
+          typeof parsed.landedRevertedCount === "number" ? parsed.landedRevertedCount : 0,
+        virtualFeesPaidUsd:
+          typeof parsed.virtualFeesPaidUsd === "number" ? parsed.virtualFeesPaidUsd : 0,
         virtualStartingBalanceUsd:
           typeof parsed.virtualStartingBalanceUsd === "number" && parsed.virtualStartingBalanceUsd > 0
             ? parsed.virtualStartingBalanceUsd
@@ -582,11 +614,48 @@ export class LiquidationExecutor {
   }
 
   /**
-   * Computes dynamic competition-aware Jito tip:
-   * - Uncontested niche markets (Figure, Maple, JupiterLend, extra markets) with no race misses
-   *   bid a minimal base tip (~1.05x P50 floor, capped at 25% of profit) to maximize net profit.
-   * - Crowded markets or large gross-profit opportunities scale up toward profitFundedTipCapPct (80%)
-   *   while always preserving >= minProfitUsd net after gas + tip.
+   * Fetches recent prioritization fees (cached 15s) so priority fee is accounted
+   * separately from Jito tips and adapts to current slot congestion.
+   */
+  public async getDynamicPriorityFeeMicroLamports(): Promise<number> {
+    const now = Date.now();
+    if (
+      this.cachedDynamicPriorityFeeMicroLamports !== null &&
+      now - this.dynamicPriorityFeeFetchedAt < 15_000
+    ) {
+      return this.cachedDynamicPriorityFeeMicroLamports;
+    }
+
+    try {
+      const fees = await this.rpcManager.withReadConnection("recentPriorityFees", (conn) =>
+        conn.getRecentPrioritizationFees()
+      );
+      const nonZero = fees
+        .map((f) => f.prioritizationFee)
+        .filter((v) => Number.isFinite(v) && v > 0)
+        .sort((a, b) => a - b);
+      if (nonZero.length > 0) {
+        const p75 = nonZero[Math.min(nonZero.length - 1, Math.floor(nonZero.length * 0.75))];
+        const bounded = Math.min(200_000, Math.max(this.config.priorityFeeMicroLamports, p75));
+        this.cachedDynamicPriorityFeeMicroLamports = bounded;
+        this.dynamicPriorityFeeFetchedAt = now;
+        return bounded;
+      }
+    } catch {
+      // Fallback to configured priorityFeeMicroLamports
+    }
+
+    this.cachedDynamicPriorityFeeMicroLamports = this.config.priorityFeeMicroLamports;
+    this.dynamicPriorityFeeFetchedAt = now;
+    return this.config.priorityFeeMicroLamports;
+  }
+
+  /**
+   * Profit-Retaining Dynamic Jito Bidding (T_max = G - C - M):
+   * - G = estimated gross proceeds, C = non-tip costs, M = MIN_PROFIT_USD
+   * - T_max = max(0, G - C - M), bounded by MAX_JITO_TIP_USD and wallet SOL reserve guard.
+   * - Bids low (1.05x P50 floor) on uncontested niche markets; scales up within T_max when
+   *   competitor history exists, and skips if required competitive tip exceeds T_max.
    */
   public computeJitoTipLamports(
     netProfitBeforeTipUsd: number,
@@ -597,40 +666,49 @@ export class LiquidationExecutor {
     if (netProfitBeforeTipUsd <= 0 || solUsd <= 0) return null;
     const isNiche = options?.isNicheMarket ?? false;
 
-    // Incorporate competitor moving-average winning tip bps if historical race misses exist
+    // T_max = max(0, G - C - M), capped by MAX_JITO_TIP_USD for $10 bankroll protection
+    const tMaxUsd = computeProfitRetainingMaxTipUsd({
+      grossProceedsUsd: netProfitBeforeTipUsd,
+      nonTipCostsUsd: 0, // netProfitBeforeTipUsd is already G - C
+      minRetainedProfitUsd: this.config.minProfitUsd,
+      maxSingleTipUsd: this.config.maxJitoTipUsd,
+    });
+    if (tMaxUsd <= 0) return null;
+
+    const tMaxLamports = Math.floor((tMaxUsd / solUsd) * 1e9);
+
+    // Wallet SOL reserve guard: never spend below MIN_WALLET_SOL_RESERVE on Jito tips
+    const availableReserveSol = Math.max(0, this.latestSolBalance - this.config.minWalletSolReserve);
+    const reserveCapLamports = this.config.dryRun
+      ? tMaxLamports
+      : Math.floor(availableReserveSol * 1e9);
+
+    const effectiveMaxCap = profitFunded
+      ? Math.min(tMaxLamports, reserveCapLamports > 0 ? Math.max(tMaxLamports, reserveCapLamports) : tMaxLamports)
+      : Math.min(tMaxLamports, this.config.maxJitoTipLamports, reserveCapLamports);
+
+    if (effectiveMaxCap < MIN_JITO_TIP_LAMPORTS) {
+      return null;
+    }
+
+    // Compare Jito tip floor & observed competition against T_max
     const recommendedBps = this.tipTracker.getRecommendedTipBps(netProfitBeforeTipUsd);
     const competitorMatchedLamports =
       recommendedBps !== null
         ? Math.ceil(((netProfitBeforeTipUsd * (recommendedBps / 10_000)) / solUsd) * 1e9)
         : 0;
 
-    // Scale tip cap dynamically: keep minimal cap (25%-35%) on uncontested niche/small wins,
-    // and only scale up toward profitFundedTipCapPct (0.80) when gross profit is large enough
-    // to clear a meaningful net minimum after gas + tip.
-    const highUpsideThresholdUsd = Math.max(this.config.minProfitUsd * 3, 2.5);
-    let tipCapFraction: number;
-    if (!profitFunded) {
-      tipCapFraction = 0.25;
-    } else if (isNiche && competitorMatchedLamports === 0 && netProfitBeforeTipUsd < highUpsideThresholdUsd) {
-      tipCapFraction = 0.25;
-    } else if (netProfitBeforeTipUsd < highUpsideThresholdUsd) {
-      tipCapFraction = Math.min(this.config.profitFundedTipCapPct, 0.45);
-    } else {
-      tipCapFraction = this.config.profitFundedTipCapPct;
-    }
-
-    const maxProfitCapLamports = Math.floor(((netProfitBeforeTipUsd * tipCapFraction) / solUsd) * 1e9);
-    const reserveMinProfitCapLamports = Math.floor(
-      ((Math.max(0, netProfitBeforeTipUsd - this.config.minProfitUsd)) / solUsd) * 1e9
-    );
-    const rawCap = Math.min(maxProfitCapLamports, reserveMinProfitCapLamports);
-    const effectiveMaxCap = profitFunded ? rawCap : Math.min(rawCap, this.config.maxJitoTipLamports);
-    if (effectiveMaxCap < MIN_JITO_TIP_LAMPORTS) {
+    // Skip opportunity if observed competitive tip exceeds T_max
+    if (competitorMatchedLamports > effectiveMaxCap) {
       return null;
     }
 
     const baseFloorMultiplier = isNiche && competitorMatchedLamports === 0 ? 1.05 : 1.15;
     const p50WithMultiplier = Math.ceil(this.latestJitoP50Lamports * baseFloorMultiplier);
+    if (p50WithMultiplier > effectiveMaxCap) {
+      return null;
+    }
+
     const desiredBid = Math.max(MIN_JITO_TIP_LAMPORTS, p50WithMultiplier, competitorMatchedLamports);
     return Math.min(desiredBid, effectiveMaxCap);
   }
@@ -952,35 +1030,53 @@ export class LiquidationExecutor {
 
   public async tryExecute(candidate: LiquidationCandidate): Promise<boolean> {
     if (candidate.status !== "LIQUIDATABLE") return false;
+    if (this.inFlightTargets.has(candidate.targetId)) return false;
+
+    const now = Date.now();
+    // Capital protection: pause execution if candidate data is stale
+    if (now - candidate.detectedAtMs > this.config.maxDataStaleMs) {
+      if (this.config.dryRun) {
+        this.paperStats.failureHistogram["stale_candidate_skipped"] =
+          (this.paperStats.failureHistogram["stale_candidate_skipped"] ?? 0) + 1;
+        this.savePaperStatsAsync();
+      }
+      return false;
+    }
 
     const grossTheoreticalBonusUsd = candidate.expectedCollateralUsd - candidate.repayUsd;
     if (grossTheoreticalBonusUsd < this.config.minProfitUsd) {
       return false;
     }
 
-    const now = Date.now();
-
-    // 1) Local pre-check BEFORE recentlyAttempted.set and trackUniqueTargetAndStaleness
-    const grossBonusUsd = candidate.expectedCollateralUsd - candidate.repayUsd;
-    const protocolFeeUsd =
-      (grossBonusUsd * (candidate.protocolLiquidationFeePct ?? 0)) / 100;
-    const flashFeeUsd = 0; // Jupiter Lend flashloan fee = 0%
-    const estSwapCostUsd =
-      candidate.debtMint === candidate.collateralMint
-        ? 0
-        : candidate.expectedCollateralUsd * 0.0005;
+    // 1) Centralized P_net local pre-check BEFORE recentlyAttempted.set and trackUniqueTargetAndStaleness
+    const dynamicPriorityMicroLamports = await this.getDynamicPriorityFeeMicroLamports();
+    const estCu = candidate.protocol === "JupiterLend" ? 500_000 : 700_000;
+    const estBaseTxFeeUsd = (BASE_TX_FEE_LAMPORTS / 1e9) * this.solPriceUsd;
+    const estPriorityFeeUsd =
+      (((estCu * dynamicPriorityMicroLamports) / 1_000_000) / 1e9) * this.solPriceUsd;
     const estTipLamports = Math.max(
       MIN_JITO_TIP_LAMPORTS,
       Math.ceil(this.latestJitoP50Lamports * 1.15)
     );
     const estTipUsd = (estTipLamports / 1e9) * this.solPriceUsd;
-    const estNetPreCheckUsd =
-      grossBonusUsd - protocolFeeUsd - flashFeeUsd - estSwapCostUsd - estTipUsd;
+    const sameMintPre = candidate.debtMint === candidate.collateralMint;
+    const preCheckPNet = calculateNetProfitBreakdown({
+      grossProceedsUsd: grossTheoreticalBonusUsd,
+      protocolLiquidationFeeUsd:
+        (grossTheoreticalBonusUsd * (candidate.protocolLiquidationFeePct ?? 0)) / 100,
+      flashLoanFeeUsd: 0,
+      dexSwapFeeUsd: sameMintPre ? 0 : candidate.expectedCollateralUsd * 0.0005,
+      slippageUsd: sameMintPre ? 0 : candidate.expectedCollateralUsd * 0.001,
+      baseTxFeeUsd: estBaseTxFeeUsd,
+      priorityFeeUsd: estPriorityFeeUsd,
+      jitoTipUsd: estTipUsd,
+    });
+    const estNetPreCheckUsd = preCheckPNet.netProfitUsd;
     if (estNetPreCheckUsd < this.config.minProfitUsd) {
       if (this.config.dryRun) {
         this.paperStats.failureHistogram["local_precheck_below_min"] =
           (this.paperStats.failureHistogram["local_precheck_below_min"] ?? 0) + 1;
-        this.savePaperStats();
+        this.savePaperStatsAsync();
       }
       return true;
     }
@@ -1008,6 +1104,7 @@ export class LiquidationExecutor {
     // 60s cooldown so skipped/unprofitable targets don't spam RPC calls every 3s
     if (now - lastAttempt < 60_000) return false;
     this.recentlyAttempted.set(candidate.targetId, now);
+    this.inFlightTargets.add(candidate.targetId);
 
     const marketKey = this.getMarketBreakdownKey(candidate);
     if (this.config.dryRun) {
@@ -1079,11 +1176,13 @@ export class LiquidationExecutor {
       );
       this.protocolCuCache.set(cuCacheKey, learnedCuLimit);
 
-      // Compute exact gas fee & verify net profit after CU + profit-funded Jito tip
-      const estimatedFeeLamports =
-        BASE_TX_FEE_LAMPORTS +
-        Math.ceil((targetCuLimit * this.config.priorityFeeMicroLamports) / 1_000_000);
-      const estimatedFeeUsd = (estimatedFeeLamports / 1e9) * solUsd;
+      // Compute exact gas + dynamic priority fee & verify P_net after CU + profit-retaining Jito tip
+      const baseFeeUsd = (BASE_TX_FEE_LAMPORTS / 1e9) * solUsd;
+      const priorityFeeLamports = Math.ceil(
+        (targetCuLimit * dynamicPriorityMicroLamports) / 1_000_000
+      );
+      const priorityFeeUsd = (priorityFeeLamports / 1e9) * solUsd;
+      const estimatedFeeUsd = baseFeeUsd + priorityFeeUsd;
       const netProfitAfterTipUsd = built.netProfitAfterTipBeforeGasUsd - estimatedFeeUsd;
       const tipUsd = (built.tipLamports / 1e9) * solUsd;
       const profitable = netProfitAfterTipUsd >= this.config.minProfitUsd;
@@ -1124,9 +1223,22 @@ export class LiquidationExecutor {
 
         this.paperStats.passingSimulations += 1;
         this.paperStats.rawPassingSims += 1;
-        this.paperStats.grossSimulatedProfitUsd += netProfitAfterTipUsd + tipUsd;
+        this.paperStats.grossSimulatedProfitUsd += netProfitAfterTipUsd + tipUsd + estimatedFeeUsd;
         this.paperStats.virtualJitoTipsPaidUsd += tipUsd;
+        this.paperStats.virtualFeesPaidUsd += estimatedFeeUsd;
         this.paperStats.netPaperProfitUsd += netProfitAfterTipUsd;
+        this.paperStats.lastExecutionRecord = {
+          targetId: candidate.targetId,
+          status: "WIN",
+          grossProceedsUsd: netProfitAfterTipUsd + tipUsd + estimatedFeeUsd,
+          nonTipCostsUsd: estimatedFeeUsd,
+          jitoTipUsd: tipUsd,
+          netProfitUsd: netProfitAfterTipUsd,
+          detectedSlot,
+          submittedSlot: readySlot,
+          slotLag: Math.max(0, readySlot - detectedSlot),
+          timestamp: new Date().toISOString(),
+        };
         this.savePaperStats();
 
         console.log(
@@ -1180,6 +1292,8 @@ export class LiquidationExecutor {
         console.log(
           `[Jito] Bundle for ${candidate.targetId} did not land in slot window ($0 gas & $0 tip spent).`
         );
+        this.paperStats.droppedBundlesCount += 1;
+        this.savePaperStatsAsync();
         const targetAccount =
           candidate.protocol === "Kamino"
             ? new PublicKey(candidate.obligation.obligationAddress)
@@ -1233,6 +1347,8 @@ export class LiquidationExecutor {
       console.error(`[Executor] Error handling ${candidate.targetId}: ${message}`);
       await this.enforceKillSwitch(`error-recovery (${candidate.targetId})`);
       return true;
+    } finally {
+      this.inFlightTargets.delete(candidate.targetId);
     }
   }
 
@@ -1484,6 +1600,7 @@ export class LiquidationExecutor {
       const slotLag = Math.max(0, params.readySlot - winnerSlot);
       const prevMissed = this.paperStats.missedRaces;
       this.paperStats.missedRaces = prevMissed + 1;
+      this.paperStats.droppedBundlesCount += 1;
       this.paperStats.avgSlotLag = Number(
         (((this.paperStats.avgSlotLag * prevMissed) + slotLag) / this.paperStats.missedRaces).toFixed(2)
       );

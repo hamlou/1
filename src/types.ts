@@ -24,6 +24,7 @@ export interface BaseCandidate {
   expectedCollateralUsd: number;
   liquidationBonusPct: number;
   protocolLiquidationFeePct?: number;
+  estimatedNetProfitUsd?: number;
   detectedAtMs: number;
 }
 

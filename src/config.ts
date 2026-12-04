@@ -187,6 +187,9 @@ export interface BotConfig {
   dexArbDryRunOnly: boolean;
   dexArbMinSpreadPct: number;
   dexArbIntervalMs: number;
+  minWalletSolReserve: number;
+  maxJitoTipUsd: number;
+  maxDataStaleMs: number;
 }
 
 function parseBoolean(value: string | undefined, defaultValue: boolean): boolean {
@@ -486,6 +489,19 @@ export function loadConfig(): BotConfig {
   const dexArbIntervalMs = Math.round(
     parsePositiveNumber("DEX_ARB_INTERVAL_MS", process.env.DEX_ARB_INTERVAL_MS, 15_000)
   );
+  const minWalletSolReserve = parseNonNegativeNumber(
+    "MIN_WALLET_SOL_RESERVE",
+    process.env.MIN_WALLET_SOL_RESERVE,
+    0.02
+  );
+  const maxJitoTipUsd = parsePositiveNumber(
+    "MAX_JITO_TIP_USD",
+    process.env.MAX_JITO_TIP_USD,
+    2.0
+  );
+  const maxDataStaleMs = Math.round(
+    parsePositiveNumber("MAX_DATA_STALE_MS", process.env.MAX_DATA_STALE_MS, 15_000)
+  );
 
   return {
     dryRun,
@@ -531,5 +547,8 @@ export function loadConfig(): BotConfig {
     dexArbDryRunOnly,
     dexArbMinSpreadPct,
     dexArbIntervalMs,
+    minWalletSolReserve,
+    maxJitoTipUsd,
+    maxDataStaleMs,
   };
 }

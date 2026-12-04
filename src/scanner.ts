@@ -42,6 +42,7 @@ import {
   KAMINO_JLP_MARKET,
   USDC_MINT,
 } from "./config.js";
+import { calculateNetProfitBreakdown } from "./profit.js";
 import { RpcManager } from "./rpc-manager.js";
 import {
   JupiterLendCandidate,
@@ -1318,12 +1319,14 @@ export class PositionScanner {
 
     await Promise.all(tasks);
 
-    // Sort liquidatable opportunities: USDC debt first, then highest expected USD bonus
+    // Sort liquidatable opportunities by expected net profit (P_net) descending, then USDC debt tie-breaker
     liquidatable.sort((a, b) => {
+      const aNet = a.estimatedNetProfitUsd ?? a.expectedCollateralUsd - a.repayUsd;
+      const bNet = b.estimatedNetProfitUsd ?? b.expectedCollateralUsd - b.repayUsd;
+      if (Math.abs(bNet - aNet) > 0.01) return bNet - aNet;
       const aUsdc = a.debtMint === USDC_MINT.toBase58() ? 1 : 0;
       const bUsdc = b.debtMint === USDC_MINT.toBase58() ? 1 : 0;
-      if (aUsdc !== bUsdc) return bUsdc - aUsdc;
-      return b.expectedCollateralUsd - b.repayUsd - (a.expectedCollateralUsd - a.repayUsd);
+      return bUsdc - aUsdc;
     });
 
     // Sync Helius WebSocket subscriptions for PRE_STAGED (HF < 1.02) accounts
@@ -2430,9 +2433,22 @@ export class PositionScanner {
     const protocolLiquidationFeePct =
       pair.depositReserve.state.config.protocolLiquidationFeePct ?? 0;
 
-    // Skip liquidatable dust whose gross liquidation bonus cannot even clear MIN_PROFIT_USD ($0.75)
+    // Centralized P_net check: subtract protocol fee, swap fee, conservative slippage, tx/priority fee, and base tip
     const grossBonusUsd = expectedCollateralUsd - targetRepayUsd;
-    if (isReady && grossBonusUsd < this.config.minProfitUsd) {
+    const sameMint = colMintStr === debtMintStr;
+    const protocolLiquidationFeeUsd = (grossBonusUsd * protocolLiquidationFeePct) / 100;
+    const pNet = calculateNetProfitBreakdown({
+      grossProceedsUsd: grossBonusUsd,
+      protocolLiquidationFeeUsd,
+      flashLoanFeeUsd: 0,
+      dexSwapFeeUsd: sameMint ? 0 : expectedCollateralUsd * 0.0005,
+      slippageUsd: sameMint ? 0 : expectedCollateralUsd * 0.0015,
+      baseTxFeeUsd: 0.001,
+      priorityFeeUsd: 0.007,
+      jitoTipUsd: 0.002,
+    });
+
+    if (isReady && pNet.netProfitUsd < this.config.minProfitUsd) {
       return null;
     }
 
@@ -2442,7 +2458,7 @@ export class PositionScanner {
       !isReady &&
       this.config.filterStableLoops &&
       isStableLoopPair(colToken.symbol, debtToken.symbol) &&
-      grossBonusUsd < this.config.stableLoopMinProfitUsd
+      pNet.netProfitUsd < this.config.stableLoopMinProfitUsd
     ) {
       return null;
     }
@@ -2475,6 +2491,7 @@ export class PositionScanner {
       expectedCollateralUsd,
       liquidationBonusPct: bonusPct,
       protocolLiquidationFeePct,
+      estimatedNetProfitUsd: pNet.netProfitUsd,
       detectedAtMs: Date.now(),
       kaminoMarketAddress: state.marketAddress,
       kaminoMarket: state.market,
