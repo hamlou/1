@@ -55,7 +55,10 @@ const JUPITER_Q48 = new Decimal(2).pow(48);
 const JUPITER_ORACLE_SCALE = new Decimal(1e15);
 const KAMINO_DISCOVERY_INTERVAL_MS = 3_600_000; // Re-index all market obligations at most once per hour
 const KAMINO_MARKET_REFRESH_INTERVAL_MS = 45_000; // Refresh Kamino reserve prices/rates every 45s
-const JUPITER_ORACLE_CACHE_MS = 30_000; // Refresh healthy vault oracles every 30s (3s if HF < 1.05)
+const JUPITER_ORACLE_CACHE_MS = 30_000;
+// A single provider cannot price every vault in one cycle; refresh the stalest few and let the
+// rest use their cached price so the scan still finishes inside the interval.
+const JUPITER_ORACLE_REFRESH_PER_SCAN = 6; // Refresh healthy vault oracles every 30s (3s if HF < 1.05)
 const JUPITER_PRICE_CACHE_TTL_MS = 60_000;
 const HOT_WATCHLIST_HF_THRESHOLD = 1 / 0.95; // Within 5% of liquidation threshold
 const HOT_EVAL_DEBOUNCE_MS = 1500;
@@ -1619,6 +1622,50 @@ export class PositionScanner {
     }
   }
 
+  /**
+   * Load Jupiter vault states in provider-sized batches. Broadening vault discovery made the
+   * single getMultipleAccounts call exceed small provider caps ("max 5"), which failed the whole
+   * scan, so start from the learned cap and halve any batch the provider still rejects.
+   */
+  private async fetchJupVaultStatesChunked(
+    pubkeys: PublicKey[]
+  ): Promise<Array<{ data: Buffer } | null>> {
+    const label = "jupLoadVaultStatesBatch";
+    const results: Array<{ data: Buffer } | null> = new Array(pubkeys.length).fill(null);
+    const indexByKey = new Map<string, number>();
+    pubkeys.forEach((pk, idx) => indexByKey.set(pk.toBase58(), idx));
+
+    let size = Math.max(1, Math.min(25, this.rpcManager.getLearnedAccountCap(label) ?? 25));
+    const queue: PublicKey[][] = [];
+    for (let i = 0; i < pubkeys.length; i += size) {
+      queue.push(pubkeys.slice(i, i + size));
+    }
+
+    while (queue.length > 0) {
+      const part = queue.shift()!;
+      let infos: Array<{ data: Buffer } | null> | null = null;
+      try {
+        infos = await this.rpcManager.withReadConnection(label, (connection) =>
+          connection.getMultipleAccountsInfo(part, "confirmed")
+        );
+      } catch {
+        infos = null;
+      }
+      if (!infos) {
+        if (part.length === 1) continue;
+        size = Math.ceil(part.length / 2);
+        queue.unshift(part.slice(0, size), part.slice(size));
+        continue;
+      }
+      part.forEach((pk, idx) => {
+        const target = indexByKey.get(pk.toBase58());
+        if (target !== undefined) results[target] = infos![idx] ?? null;
+      });
+    }
+
+    return results;
+  }
+
   private async scanJupiterLend(): Promise<{
     vaultsScanned: number;
     lowestHf: number | null;
@@ -1636,10 +1683,7 @@ export class PositionScanner {
       market: this.config.jupiterLendMarket,
     });
     const statePubkeys = Array.from(this.jupVaultStatePubkeys.values());
-    const accountInfos = await this.rpcManager.withReadConnection(
-      "jupLoadVaultStatesBatch",
-      (connection) => connection.getMultipleAccountsInfo(statePubkeys, "confirmed")
-    );
+    const accountInfos = await this.fetchJupVaultStatesChunked(statePubkeys);
 
     const states: Array<{ publicKey: PublicKey; account: any }> = [];
     accountInfos.forEach((info, idx) => {
@@ -1658,7 +1702,15 @@ export class PositionScanner {
     let lowestHf: number | null = null;
     const now = Date.now();
 
-    for (const s of states) {
+    // Stalest first, so a capped refresh budget still cycles through every vault.
+    const orderedStates = states.slice().sort((a, b) => {
+      const ta = this.jupVaultMetaCache.get(a.account.vaultId)?.cachedOracleFetchedAt ?? 0;
+      const tb = this.jupVaultMetaCache.get(b.account.vaultId)?.cachedOracleFetchedAt ?? 0;
+      return ta - tb;
+    });
+    let oracleRefreshBudget = JUPITER_ORACLE_REFRESH_PER_SCAN;
+
+    for (const s of orderedStates) {
       const state = s.account;
       const meta = this.jupVaultMetaCache.get(state.vaultId);
       if (!meta) continue;
@@ -1693,7 +1745,9 @@ export class PositionScanner {
         now - meta.cachedOracleFetchedAt < JUPITER_ORACLE_CACHE_MS;
 
       let oraclePriceLiquidate = meta.cachedOraclePriceLiquidate;
-      if (!cacheFresh || isHotVault) {
+      const wantsOracleRefresh = !cacheFresh || isHotVault;
+      if (wantsOracleRefresh && (isHotVault || oracleRefreshBudget > 0)) {
+        if (!isHotVault) oracleRefreshBudget -= 1;
         const oracleData = await this.rpcManager
           .withReadConnection(`jupOracle-${meta.vaultId}`, (connection) =>
             readOraclePrice({
