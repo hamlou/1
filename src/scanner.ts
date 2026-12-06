@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { Client as JupiterLendApiClient } from "@jup-ag/lend/api";
 import {
   getLiquidations,
@@ -193,6 +195,8 @@ export class PositionScanner {
 
   private kaminoMarkets = new Map<string, KaminoMarketState>();
   private kaminoDiscoveryInFlight = false;
+  private kaminoWatchlistLoaded = false;
+  private kaminoWatchlistPersistedAtMs = 0;
   private hotReevalInFlight = false;
   private readonly hotMarketReloadInFlight = new Set<string>();
   private extraKaminoMarketAddresses: string[] = [];
@@ -2069,6 +2073,7 @@ export class PositionScanner {
     if (loadedStates.length === 0) {
       return { obligationsTracked: 0, lowestHf: null, preStaged: [], liquidatable: [] };
     }
+    this.loadKaminoWatchlistFromDisk();
 
     const now = Date.now();
     latestInstant = await this.rpcManager.withReadKitRpc("kaminoLedgerInstant", async (rpc) => {
@@ -2120,6 +2125,7 @@ export class PositionScanner {
             nextToDiscover.lastDiscoveryMs = Date.now();
             nextToDiscover.isDiscovering = false;
             this.kaminoDiscoveryInFlight = false;
+            this.persistKaminoWatchlist(true);
           });
       }
     }
@@ -2157,6 +2163,7 @@ export class PositionScanner {
       }
     }
 
+    this.persistKaminoWatchlist();
     return { obligationsTracked, lowestHf, preStaged, liquidatable };
   }
 
@@ -2253,6 +2260,87 @@ export class PositionScanner {
       }
     } finally {
       this.accrualTickBusy = false;
+    }
+  }
+
+  private kaminoWatchlistFile(): string {
+    return path.join(process.cwd(), "kamino-watchlist.json");
+  }
+
+  /**
+   * A warm Kamino index used to die with the process: every restart re-scanned ~50k obligations
+   * blind for 10-30 minutes. Reload the saved watchlist and slot so discovery resumes with an
+   * incremental `changedSinceSlot` sweep instead.
+   */
+  private loadKaminoWatchlistFromDisk(): void {
+    if (this.kaminoWatchlistLoaded) return;
+    this.kaminoWatchlistLoaded = true;
+    const file = this.kaminoWatchlistFile();
+
+    let parsed: any;
+    try {
+      parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch {
+      return;
+    }
+    if (!parsed || parsed.version !== 1 || !parsed.markets || typeof parsed.markets !== "object") {
+      return;
+    }
+
+    let restored = 0;
+    for (const [addr, entry] of Object.entries<any>(parsed.markets)) {
+      const state = this.kaminoMarkets.get(addr);
+      if (!state || !entry) continue;
+      if (typeof entry.lastScannedSlot === "number" && entry.lastScannedSlot > 0) {
+        state.lastScannedSlot = entry.lastScannedSlot;
+      }
+      if (typeof entry.totalIndexedAccounts === "number") {
+        state.totalIndexedAccounts = entry.totalIndexedAccounts;
+      }
+      if (Array.isArray(entry.pubkeys)) {
+        for (const pk of entry.pubkeys) {
+          if (typeof pk === "string" && pk.length > 0) {
+            state.watchlistPubkeys.add(address(pk));
+          }
+        }
+      }
+      restored += state.watchlistPubkeys.size;
+    }
+
+    if (restored > 0) {
+      console.log(
+        `[Scanner:Kamino] Restored ${restored} watchlist target(s) from ${file}; discovery resumes incrementally.`
+      );
+    }
+  }
+
+  private persistKaminoWatchlist(force = false): void {
+    const now = Date.now();
+    if (!force && now - this.kaminoWatchlistPersistedAtMs < 30_000) return;
+    this.kaminoWatchlistPersistedAtMs = now;
+
+    const markets: Record<
+      string,
+      { lastScannedSlot?: number; totalIndexedAccounts: number; pubkeys: string[] }
+    > = {};
+    for (const [addr, state] of this.kaminoMarkets.entries()) {
+      if (state.watchlistPubkeys.size === 0 && state.totalIndexedAccounts === 0) continue;
+      markets[addr] = {
+        lastScannedSlot: state.lastScannedSlot,
+        totalIndexedAccounts: state.totalIndexedAccounts,
+        pubkeys: Array.from(state.watchlistPubkeys),
+      };
+    }
+
+    const file = this.kaminoWatchlistFile();
+    try {
+      const tmp = `${file}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ version: 1, savedAtMs: now, markets }));
+      fs.renameSync(tmp, file);
+    } catch (err) {
+      console.warn(
+        `[Scanner:Kamino] Watchlist persist failed: ${err instanceof Error ? err.message : String(err)}`
+      );
     }
   }
 
