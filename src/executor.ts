@@ -1896,13 +1896,24 @@ export class LiquidationExecutor {
           return null;
         }
 
-        const quote = await this.fetchJupiterQuote({
+        let quote = await this.fetchJupiterQuote({
           inputMint: candidate.collateralMint,
           outputMint: candidate.debtMint,
           amountRaw: swapInAmount,
           slippageBps: this.config.maxSlippageBps,
           routeAttempts: profile,
         });
+
+        // Retry once with relaxed slippage for illiquid collateral/debt pairs.
+        if (!quote) {
+          quote = await this.fetchJupiterQuote({
+            inputMint: candidate.collateralMint,
+            outputMint: candidate.debtMint,
+            amountRaw: swapInAmount,
+            slippageBps: Math.min(500, this.config.maxSlippageBps * 2),
+            routeAttempts: [{ onlyDirectRoutes: "false", maxAccounts: "20" }],
+          });
+        }
 
         if (!quote) {
           if (attemptIdx === 0) {
