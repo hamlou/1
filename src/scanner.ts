@@ -2419,6 +2419,22 @@ export class PositionScanner {
     return out;
   }
 
+  /** Throttled one-line reason for why a near-threshold Kamino target was dropped. */
+  private readonly kaminoDropLogAt = new Map<string, number>();
+
+  private noteKaminoDrop(obligationAddress: string, healthFactor: number, reason: string): void {
+    if (healthFactor > 1.05) return;
+    const key = `${obligationAddress}|${reason}`;
+    const now = Date.now();
+    const last = this.kaminoDropLogAt.get(key);
+    if (last !== undefined && now - last < 60_000) return;
+    if (this.kaminoDropLogAt.size > 5000) this.kaminoDropLogAt.clear();
+    this.kaminoDropLogAt.set(key, now);
+    console.log(
+      `[Filter:Kamino] drop ${obligationAddress.slice(0, 8)}... hf=${healthFactor.toFixed(4)} reason=${reason}`
+    );
+  }
+
   private findBestAllowedKaminoPair(
     market: KaminoMarket,
     obligation: KaminoObligation,
@@ -2498,12 +2514,20 @@ export class PositionScanner {
 
     // Enforce $50 - $1,500 target debt window
     if (totalBorrowUsd < this.config.minDebtUsd || totalBorrowUsd > this.config.maxDebtUsd) {
+      this.noteKaminoDrop(
+        obligation.obligationAddress.toString(),
+        healthFactor,
+        `debt_${totalBorrowUsd.toFixed(0)}_outside_${this.config.minDebtUsd}-${this.config.maxDebtUsd}`
+      );
       return null;
     }
 
     const allowUnlisted = this.config.allowExtraMarketTokens && state.isExtraMarket;
     const pair = this.findBestAllowedKaminoPair(state.market, obligation, allowUnlisted);
-    if (!pair) return null;
+    if (!pair) {
+      this.noteKaminoDrop(obligation.obligationAddress.toString(), healthFactor, "no_allowed_pair");
+      return null;
+    }
 
     const debtMintStr = pair.borrowReserve.getLiquidityMint().toString();
     const colMintStr = pair.depositReserve.getLiquidityMint().toString();
@@ -2527,7 +2551,17 @@ export class PositionScanner {
     );
 
     // Ensure the actual single liquidation leg is worthwhile (at least $10 so bonus can clear $0.75)
-    if (targetRepayUsd < 10) return null;
+    // Keep the leg above the point where the bonus can clear fees, but below the
+    // old $10 floor so small near-threshold positions still pre-stage.
+    const minLegUsd = Math.max(1, this.config.minProfitUsd * 2);
+    if (targetRepayUsd < minLegUsd) {
+      this.noteKaminoDrop(
+        obligation.obligationAddress.toString(),
+        healthFactor,
+        `leg_${targetRepayUsd.toFixed(2)}_under_${minLegUsd.toFixed(2)}`
+      );
+      return null;
+    }
 
     const repayRatio = targetRepayUsd / pair.borrowUsd;
     const repayAmountLamports = pair.borrowAmountLamports.mul(repayRatio).floor();
@@ -2557,6 +2591,11 @@ export class PositionScanner {
     });
 
     if (isReady && pNet.netProfitUsd < this.config.minProfitUsd) {
+      this.noteKaminoDrop(
+        obligation.obligationAddress.toString(),
+        healthFactor,
+        `net_${pNet.netProfitUsd.toFixed(2)}_under_${this.config.minProfitUsd}`
+      );
       return null;
     }
 
