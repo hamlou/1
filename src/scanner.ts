@@ -2289,6 +2289,82 @@ export class PositionScanner {
     pubkeys: Address[],
     instant: LedgerInstant
   ): Promise<KaminoObligation[]> {
+    try {
+      return await this.hydrateObligationsStrict(market, pubkeys, instant);
+    } catch (err) {
+      return this.recoverHydrationBatch(market, pubkeys, instant, err);
+    }
+  }
+
+  /**
+   * A failed hydration batch used to be dropped entirely, which lost those
+   * obligations on cold start when a provider rejects large
+   * getMultipleAccounts calls. Split into smaller chunks and retry once with
+   * backoff so discovery still indexes every active obligation.
+   */
+  private async recoverHydrationBatch(
+    market: KaminoMarket,
+    pubkeys: Address[],
+    instant: LedgerInstant,
+    firstErr: unknown
+  ): Promise<KaminoObligation[]> {
+    const splitAccounts = 25;
+    const minSplitAccounts = 5;
+    if (pubkeys.length <= 1) throw firstErr;
+
+    const reason = firstErr instanceof Error ? firstErr.message : String(firstErr);
+    // Some providers cap getMultipleAccounts inputs ("max 5"); honour that cap
+    // directly instead of halving repeatedly, which costs extra round-trips.
+    const reportedCap = Number(/max\s+(\d+)/i.exec(reason)?.[1]);
+    const size =
+      Number.isFinite(reportedCap) && reportedCap >= 1
+        ? Math.min(splitAccounts, Math.floor(reportedCap))
+        : Math.min(
+            splitAccounts,
+            Math.max(minSplitAccounts, Math.ceil(pubkeys.length / 2))
+          );
+    if (size >= pubkeys.length) throw firstErr;
+    const parts = chunks(pubkeys, size);
+    const merged: KaminoObligation[] = [];
+    let recovered = 0;
+    let failed = 0;
+    let lastErr: unknown = firstErr;
+
+    for (const part of parts) {
+      let hydrated: KaminoObligation[] | null = null;
+      for (let attempt = 0; attempt < 2 && hydrated === null; attempt++) {
+        if (attempt > 0) {
+          await new Promise((resolve) =>
+            setTimeout(resolve, 200 + Math.floor(Math.random() * 150))
+          );
+        }
+        try {
+          hydrated = await this.fetchAndHydrateObligations(market, part, instant);
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      if (hydrated) {
+        recovered += part.length;
+        for (const ob of hydrated) merged.push(ob);
+      } else {
+        failed += part.length;
+      }
+    }
+
+    console.warn(
+      `[Scanner:Kamino] Hydration split ${pubkeys.length} -> ${parts.length}x${size} after "${reason}" | recovered=${recovered} failed=${failed}${
+        failed > 0 && lastErr instanceof Error ? ` | lastErr="${lastErr.message}"` : ""
+      }`
+    );
+    return merged;
+  }
+
+  private async hydrateObligationsStrict(
+    market: KaminoMarket,
+    pubkeys: Address[],
+    instant: LedgerInstant
+  ): Promise<KaminoObligation[]> {
     const accountsRes = await this.rpcManager.withReadKitRpc("kaminoFetchObligations", (rpc) =>
       rpc.getMultipleAccounts(pubkeys, { encoding: "base64" }).send()
     );
