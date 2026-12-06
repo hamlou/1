@@ -1840,13 +1840,15 @@ export class LiquidationExecutor {
     }
 
     const sameMint = candidate.collateralMint === candidate.debtMint;
+    // Full routing first (multi-hop / >10 accounts), tightening only to fit 1232 bytes.
     const routeProfiles: Array<Array<{ onlyDirectRoutes: string; maxAccounts: string }> | undefined> =
       sameMint
         ? [undefined]
         : [
-            undefined, // Default: onlyDirectRoutes=true&maxAccounts=10 -> 14 -> false&18
-            [{ onlyDirectRoutes: "true", maxAccounts: "8" }],
-            [{ onlyDirectRoutes: "true", maxAccounts: "6" }],
+            [{ onlyDirectRoutes: "false", maxAccounts: "20" }],
+            [{ onlyDirectRoutes: "false", maxAccounts: "18" }],
+            [{ onlyDirectRoutes: "true", maxAccounts: "14" }],
+            [{ onlyDirectRoutes: "true", maxAccounts: "10" }],
           ];
 
     const tipAccountStr =
@@ -2219,14 +2221,16 @@ export class LiquidationExecutor {
       headers["x-api-key"] = this.config.jupiterApiKey;
     }
 
-    // Prefer ultra-compact direct routes first (10 -> 14 accounts) so single-tx bundle + Jito tip + jitodontfront stays <= 1232 bytes
+    // Default ladder: full routing first, then tighten only if the tx must fit 1232 bytes.
     const attempts = params.routeAttempts ?? [
-      { onlyDirectRoutes: "true", maxAccounts: "10" },
-      { onlyDirectRoutes: "true", maxAccounts: "14" },
+      { onlyDirectRoutes: "false", maxAccounts: "20" },
       { onlyDirectRoutes: "false", maxAccounts: "18" },
+      { onlyDirectRoutes: "true", maxAccounts: "14" },
+      { onlyDirectRoutes: "true", maxAccounts: "10" },
     ];
 
     let lastHttpErr: string | null = null;
+    const failures: string[] = [];
     for (const opt of attempts) {
       const qs = new URLSearchParams({
         inputMint: params.inputMint,
@@ -2243,6 +2247,9 @@ export class LiquidationExecutor {
         });
         if (!res.ok) {
           lastHttpErr = `Quote HTTP ${res.status} ${res.statusText}`;
+          failures.push(
+            `direct=${opt.onlyDirectRoutes},maxAccounts=${opt.maxAccounts}: ${lastHttpErr}`
+          );
           continue;
         }
 
@@ -2253,11 +2260,17 @@ export class LiquidationExecutor {
         }
       } catch (err) {
         lastHttpErr = err instanceof Error ? err.message : String(err);
+        failures.push(
+          `direct=${opt.onlyDirectRoutes},maxAccounts=${opt.maxAccounts}: ${lastHttpErr}`
+        );
       }
     }
 
     if (lastHttpErr) {
       this.recordJupiterFailure(lastHttpErr);
+      console.warn(
+        `[Quote] No route: in=${params.inputMint} out=${params.outputMint} amountRaw=${params.amountRaw.toString()} slippageBps=${params.slippageBps} attempts=${attempts.length} | ${failures.join(" | ")}`
+      );
     }
     return null;
   }

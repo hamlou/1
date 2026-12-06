@@ -150,6 +150,10 @@ export interface BotConfig {
   heliusWsUrl: string;
   heliusApiKey: string;
   readRpcEndpoints: string[];
+  rpcBackupEndpoints: string[];
+  rpcMaxRpsPerEndpoint: number;
+  rpcBackupMaxRps: number;
+  rpc429CooldownMs: number;
   wallet: Keypair;
   simulationPublicKey: PublicKey;
   isEphemeralDryRunWallet: boolean;
@@ -280,6 +284,27 @@ function resolveReadEndpoints(cluster: SolanaCluster, heliusUrl: string): string
   return [heliusUrl];
 }
 
+function resolveBackupEndpoints(): string[] {
+  const raw = process.env.RPC_BACKUP_ENDPOINTS?.trim() ?? "";
+  const endpoints = raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+
+  for (const url of endpoints) {
+    if (!url.startsWith("http://") && !url.startsWith("https://")) {
+      throw new Error(`Invalid RPC URL in RPC_BACKUP_ENDPOINTS: "${url}"`);
+    }
+  }
+
+  return endpoints;
+}
+
+function parsePositiveInt(raw: string | undefined, fallback: number): number {
+  const n = Number.parseInt((raw ?? "").trim(), 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
 function loadWallet(dryRun: boolean): {
   keypair: Keypair;
   simulationPublicKey: PublicKey;
@@ -342,6 +367,10 @@ export function loadConfig(): BotConfig {
   const cluster = parseCluster(process.env.SOLANA_CLUSTER);
   const { url: heliusRpcUrl, wsUrl: heliusWsUrl, apiKey: heliusApiKey } = resolveHeliusUrl(cluster);
   const readRpcEndpoints = resolveReadEndpoints(cluster, heliusRpcUrl);
+  const rpcBackupEndpoints = resolveBackupEndpoints();
+  const rpcMaxRpsPerEndpoint = parsePositiveInt(process.env.RPC_MAX_RPS_PER_ENDPOINT, 6);
+  const rpcBackupMaxRps = parsePositiveInt(process.env.RPC_BACKUP_MAX_RPS, 2);
+  const rpc429CooldownMs = parsePositiveInt(process.env.RPC_429_COOLDOWN_MS, 5000);
   const {
     keypair: wallet,
     simulationPublicKey,
@@ -510,6 +539,10 @@ export function loadConfig(): BotConfig {
     heliusWsUrl,
     heliusApiKey,
     readRpcEndpoints,
+    rpcBackupEndpoints,
+    rpcMaxRpsPerEndpoint,
+    rpcBackupMaxRps,
+    rpc429CooldownMs,
     wallet,
     simulationPublicKey,
     isEphemeralDryRunWallet,

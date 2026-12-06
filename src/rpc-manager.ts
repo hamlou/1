@@ -12,12 +12,17 @@ import { BotConfig } from "./config.js";
 interface ReadEndpointSlot {
   url: string;
   label: string;
+  isBackup: boolean;
+  rpsCap: number;
   weight: number;
   connection: Connection;
   kitRpc: Rpc<SolanaRpcApi>;
   consecutiveFailures: number;
   cooldownUntilMs: number;
   nextAvailableAtMs: number;
+  windowStartMs: number;
+  windowCount: number;
+  last429AtMs: number;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -167,6 +172,11 @@ export class RpcManager {
   private readonly readSlots: ReadEndpointSlot[];
   private readonly weightedSchedule: number[];
   private scheduleCursor = 0;
+  private readonly maxRpsPerEndpoint: number;
+  private readonly backupMaxRps: number;
+  private readonly cooldown429Ms: number;
+  /** Per-(method, endpoint) cooldown: a slot that keeps rejecting a method is skipped for it. */
+  private readonly labelBlocklist = new Map<string, number>();
 
   /** Dedicated Helius connection reserved exclusively for simulateTransaction, sendTransaction & wallet checks. */
   private readonly heliusConnection: Connection;
@@ -181,7 +191,15 @@ export class RpcManager {
   private rpcMetricsWindowStartMs = Date.now();
   private rpcMetricsTimer: ReturnType<typeof setInterval> | null = null;
 
-  constructor(config: Pick<BotConfig, "readRpcEndpoints" | "heliusRpcUrl">) {
+  constructor(
+    config: Pick<
+      BotConfig,
+      "readRpcEndpoints" | "heliusRpcUrl" | "rpcBackupEndpoints" | "rpcMaxRpsPerEndpoint" | "rpcBackupMaxRps" | "rpc429CooldownMs"
+    >
+  ) {
+    this.maxRpsPerEndpoint = Math.max(1, config.rpcMaxRpsPerEndpoint);
+    this.backupMaxRps = Math.max(1, config.rpcBackupMaxRps);
+    this.cooldown429Ms = Math.max(500, config.rpc429CooldownMs);
     this.heliusUrl = config.heliusRpcUrl;
     this.heliusConnection = new Connection(this.heliusUrl, {
       commitment: "confirmed",
@@ -221,12 +239,20 @@ export class RpcManager {
         : "Not configured in RPC_ENDPOINTS",
     });
 
-    this.readSlots = config.readRpcEndpoints.map((url) => {
+    const endpointEntries = [
+      ...config.readRpcEndpoints.map((url) => ({ url, isBackup: false })),
+      ...(config.rpcBackupEndpoints ?? [])
+        .filter((url) => !config.readRpcEndpoints.includes(url))
+        .map((url) => ({ url, isBackup: true })),
+    ];
+
+    this.readSlots = endpointEntries.map(({ url, isBackup }) => {
+      const rpsCap = isBackup
+        ? this.backupMaxRps
+        : Math.min(this.maxRpsPerEndpoint, inferEndpointRpsCap(url, perEndpointRps));
       this.readGates.set(
         url,
-        url === this.heliusUrl
-          ? this.heliusGate
-          : new EndpointGate(inferEndpointRpsCap(url, perEndpointRps))
+        url === this.heliusUrl ? this.heliusGate : new EndpointGate(rpsCap)
       );
       const pKey = classifyProviderKey(url);
       if (pKey === "other" && !this.providerHealth.has(url)) {
@@ -252,9 +278,14 @@ export class RpcManager {
           disableRetryOnRateLimit: true,
         }),
         kitRpc: createSolanaRpc(url),
+        isBackup,
+        rpsCap,
         consecutiveFailures: 0,
         cooldownUntilMs: 0,
         nextAvailableAtMs: 0,
+        windowStartMs: Date.now(),
+        windowCount: 0,
+        last429AtMs: 0,
       };
     });
 
@@ -284,7 +315,8 @@ export class RpcManager {
     return this.heliusConnection;
   }
 
-  private static readonly MULTI_ACCOUNT_BATCH_LABELS = new Set([
+  /** Batch methods that some free endpoints reject; used only to pick a longer blocklist window. */
+  private static readonly FRAGILE_BATCH_LABELS = new Set([
     "kaminoFetchObligations",
     "fetchALTsBatch",
     "qualifyMints",
@@ -292,34 +324,59 @@ export class RpcManager {
     "jupLoadVaultStatesBatch",
   ]);
 
-  private pickNextReadSlot(excludeRpcFast = false): ReadEndpointSlot {
+  private isLabelBlocked(slot: ReadEndpointSlot, label: string): boolean {
+    const key = `${label}|${slot.url}`;
+    const until = this.labelBlocklist.get(key);
+    if (until === undefined) return false;
+    if (until <= Date.now()) {
+      this.labelBlocklist.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  private blockLabel(slot: ReadEndpointSlot, label: string, ms: number): void {
+    this.labelBlocklist.set(`${label}|${slot.url}`, Date.now() + ms);
+  }
+
+  /** Sliding 1s request budget per endpoint, so no single provider gets saturated. */
+  private refillWindow(slot: ReadEndpointSlot, now: number): void {
+    if (now - slot.windowStartMs >= 1000) {
+      slot.windowStartMs = now;
+      slot.windowCount = 0;
+    }
+  }
+
+  private loadRatio(slot: ReadEndpointSlot): number {
+    this.refillWindow(slot, Date.now());
+    return slot.rpsCap <= 0 ? 1 : slot.windowCount / slot.rpsCap;
+  }
+
+  private pickNextReadSlot(label: string): ReadEndpointSlot {
     const now = Date.now();
     const total = this.weightedSchedule.length;
-    const hasNonRpcFast =
-      excludeRpcFast && this.readSlots.some((s) => !s.url.toLowerCase().includes("rpcfast.com"));
 
     for (let i = 0; i < total; i++) {
       const slotIndex = this.weightedSchedule[(this.scheduleCursor + i) % total];
       const slot = this.readSlots[slotIndex];
-      if (hasNonRpcFast && slot.url.toLowerCase().includes("rpcfast.com")) {
-        continue;
-      }
-      if (slot.cooldownUntilMs <= now) {
-        this.scheduleCursor = (this.scheduleCursor + i + 1) % total;
-        return slot;
-      }
+      if (slot.cooldownUntilMs > now) continue;
+      if (this.isLabelBlocked(slot, label)) continue;
+      this.refillWindow(slot, now);
+      if (slot.windowCount >= slot.rpsCap) continue;
+      this.scheduleCursor = (this.scheduleCursor + i + 1) % total;
+      slot.windowCount += 1;
+      return slot;
     }
 
-    // All eligible slots are in cooldown: pick the one whose cooldown expires earliest
-    const candidates = hasNonRpcFast
-      ? this.readSlots.filter((s) => !s.url.toLowerCase().includes("rpcfast.com"))
-      : this.readSlots;
-    let best = candidates[0];
-    for (const slot of candidates) {
-      if (slot.cooldownUntilMs < best.cooldownUntilMs) {
-        best = slot;
-      }
+    // Everything is cooling down or saturated: take the least-loaded eligible slot.
+    const candidates = this.readSlots.filter((s) => !this.isLabelBlocked(s, label));
+    const pool = candidates.length > 0 ? candidates : this.readSlots;
+    let best = pool[0];
+    for (const slot of pool) {
+      if (this.loadRatio(slot) < this.loadRatio(best)) best = slot;
     }
+    this.refillWindow(best, now);
+    best.windowCount += 1;
     return best;
   }
 
@@ -539,14 +596,26 @@ export class RpcManager {
     this.recordProviderSuccess(slot.url, slot.label);
   }
 
-  private markFailure(slot: ReadEndpointSlot, err: unknown): number {
+  private markFailure(slot: ReadEndpointSlot, err: unknown, label?: string): number {
     slot.consecutiveFailures += 1;
     this.recordProviderFailure(slot.url, err, slot.label);
     const isPublic =
       slot.url.includes("mainnet-beta.solana.com") || slot.url.includes("devnet.solana.com");
-    const baseMs = isRateLimitError(err) ? (isPublic ? 30_000 : 2_000) : isPublic ? 15_000 : 750;
+    const rateLimited = isRateLimitError(err);
+    if (rateLimited) slot.last429AtMs = Date.now();
+    const baseMs = rateLimited
+      ? isPublic || slot.isBackup
+        ? 15_000
+        : this.cooldown429Ms
+      : isPublic
+        ? 15_000
+        : 750;
     const backoffMs = Math.min(60_000, baseMs * Math.pow(2, slot.consecutiveFailures - 1));
     slot.cooldownUntilMs = Date.now() + backoffMs;
+    if (label && rateLimited) {
+      const fragile = RpcManager.FRAGILE_BATCH_LABELS.has(label);
+      this.blockLabel(slot, label, fragile ? 60_000 : 20_000);
+    }
     return backoffMs;
   }
 
@@ -573,10 +642,8 @@ export class RpcManager {
   ): Promise<T> {
     let lastError: unknown;
 
-    const excludeRpcFast = RpcManager.MULTI_ACCOUNT_BATCH_LABELS.has(label);
-
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      const slot = this.pickNextReadSlot(excludeRpcFast);
+      const slot = this.pickNextReadSlot(label);
       const now = Date.now();
       if (slot.cooldownUntilMs > now) {
         const waitMs = Math.min(5000, slot.cooldownUntilMs - now);
@@ -603,7 +670,7 @@ export class RpcManager {
         const authErr = isAuthError(err, httpStatus);
 
         if (authErr) {
-          this.markFailure(slot, err);
+          this.markFailure(slot, err, label);
           console.error(
             `[RPC] ${label} hit HTTP ${httpStatus ?? "auth"} error on ${slot.label} (attempt ${attempt}/${maxAttempts})`
           );
@@ -614,7 +681,7 @@ export class RpcManager {
         }
 
         if (rateLimited || transient) {
-          const backoffMs = this.markFailure(slot, err);
+          const backoffMs = this.markFailure(slot, err, label);
           console.warn(
             `[RPC] ${label} hit ${rateLimited ? "429 rate-limit" : "transient error"} on ${slot.label} (attempt ${attempt}/${maxAttempts}), backing off ${backoffMs}ms`
           );

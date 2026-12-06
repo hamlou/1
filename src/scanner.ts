@@ -212,6 +212,8 @@ export class PositionScanner {
   private hotWsOutageAlerted = false;
   private hermesFallbackTimer: ReturnType<typeof setInterval> | null = null;
   private hermesFallbackActive = false;
+  private hermesFallbackActivations = 0;
+  private hermesFallbackStartedAtMs = 0;
   private hermesLastPrices = new Map<string, number>();
   private jupStartupPrinted = false;
   private pendingSubRequests = new Map<number, { pubkey: string; kind: "oracle" | "account" }>();
@@ -585,7 +587,7 @@ export class PositionScanner {
     if (this.hotWsStopped) return;
     if (
       this.hotWsDisconnectedSinceMs > 0 &&
-      Date.now() - this.hotWsDisconnectedSinceMs >= 15_000
+      Date.now() - this.hotWsDisconnectedSinceMs >= 5_000
     ) {
       this.startHermesFallback();
     }
@@ -732,7 +734,15 @@ export class PositionScanner {
   private startHermesFallback(): void {
     if (this.hermesFallbackTimer || this.hotWsStopped) return;
     this.hermesFallbackActive = true;
-    console.warn("[HotWS:Fallback] Helius WS down >15s; activating Pyth Hermes price fallback stream.");
+    this.hermesFallbackActivations += 1;
+    this.hermesFallbackStartedAtMs = Date.now();
+    const downSec =
+      this.hotWsDisconnectedSinceMs > 0
+        ? Math.round((Date.now() - this.hotWsDisconnectedSinceMs) / 1000)
+        : 0;
+    console.warn(
+      `[HotWS:Fallback] ACTIVE (#${this.hermesFallbackActivations}) - Helius WS down ${downSec}s; polling Pyth Hermes for ${PYTH_HERMES_FEEDS.length} feed(s) every 3s.`
+    );
     const idsQuery = PYTH_HERMES_FEEDS.map((f) => `ids[]=${f.feedId}`).join("&");
     const hermesUrl = `https://hermes.pyth.network/v2/updates/price/latest?${idsQuery}`;
 
@@ -781,7 +791,14 @@ export class PositionScanner {
     }
     if (this.hermesFallbackActive) {
       this.hermesFallbackActive = false;
-      console.log("[HotWS:Fallback] Helius WS restored; stopped Pyth Hermes fallback.");
+      const activeSec =
+        this.hermesFallbackStartedAtMs > 0
+          ? Math.round((Date.now() - this.hermesFallbackStartedAtMs) / 1000)
+          : 0;
+      this.hermesFallbackStartedAtMs = 0;
+      console.log(
+        `[HotWS:Fallback] DEACTIVATED - Helius WS restored after ${activeSec}s of Hermes fallback (total activations: ${this.hermesFallbackActivations}).`
+      );
     }
   }
 
