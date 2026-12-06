@@ -2455,8 +2455,10 @@ export class PositionScanner {
 
     let bestDeposit: { reserve: KaminoReserve; usd: number } | null = null;
     for (const d of deposits) {
+      // Collateral is intentionally not allowlist-filtered: flash loans only need
+      // the debt mint to be liquid, and any collateral with a live oracle price is
+      // sold to the debt mint via Jupiter at liquidation time.
       const mintStr = d.mintAddress.toString();
-      if (!allowUnlisted && !isAllowedTokenMint(mintStr)) continue;
       const reserve = market.getReserveByAddress(d.reserveAddress);
       if (!reserve || !reserve.hasValidOraclePrice()) continue;
       const usd = d.marketValueRefreshed.toNumber();

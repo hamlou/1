@@ -420,7 +420,7 @@ export function loadConfig(): BotConfig {
   );
 
   const minDebtUsd = parsePositiveNumber("MIN_DEBT_USD", process.env.MIN_DEBT_USD, 50);
-  const maxDebtUsd = parsePositiveNumber("MAX_DEBT_USD", process.env.MAX_DEBT_USD, 1500);
+  const maxDebtUsd = parsePositiveNumber("MAX_DEBT_USD", process.env.MAX_DEBT_USD, 25000);
   if (minDebtUsd > maxDebtUsd) {
     throw new Error(`MIN_DEBT_USD (${minDebtUsd}) cannot exceed MAX_DEBT_USD (${maxDebtUsd})`);
   }
