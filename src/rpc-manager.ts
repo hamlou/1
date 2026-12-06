@@ -18,12 +18,18 @@ interface ReadEndpointSlot {
   connection: Connection;
   kitRpc: Rpc<SolanaRpcApi>;
   consecutiveFailures: number;
+  recent429Streak: number;
   cooldownUntilMs: number;
   nextAvailableAtMs: number;
   windowStartMs: number;
   windowCount: number;
   last429AtMs: number;
 }
+
+// A provider that keeps answering 429 is out of quota for the window; parking it avoids
+// burning retries and log noise until its quota window likely resets.
+const RPC_429_QUARANTINE_STRIKES = 3;
+const RPC_429_QUARANTINE_MS = 15 * 60_000;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -281,6 +287,7 @@ export class RpcManager {
         isBackup,
         rpsCap,
         consecutiveFailures: 0,
+        recent429Streak: 0,
         cooldownUntilMs: 0,
         nextAvailableAtMs: 0,
         windowStartMs: Date.now(),
@@ -393,9 +400,12 @@ export class RpcManager {
       return slot;
     }
 
-    // Everything is cooling down or saturated: take the least-loaded eligible slot.
+    // Everything is cooling down or saturated: take the least-loaded eligible slot, but only
+    // fall back to a cooling endpoint (e.g. a quarantined one) when nothing else exists.
     const candidates = this.readSlots.filter((s) => !this.isLabelBlocked(s, label));
-    const pool = candidates.length > 0 ? candidates : this.readSlots;
+    const eligible = candidates.length > 0 ? candidates : this.readSlots;
+    const ready = eligible.filter((s) => s.cooldownUntilMs <= now);
+    const pool = ready.length > 0 ? ready : eligible;
     let best = pool[0];
     for (const slot of pool) {
       if (this.loadRatio(slot) < this.loadRatio(best)) best = slot;
@@ -617,6 +627,7 @@ export class RpcManager {
 
   private markSuccess(slot: ReadEndpointSlot): void {
     slot.consecutiveFailures = 0;
+    slot.recent429Streak = 0;
     slot.cooldownUntilMs = 0;
     this.recordProviderSuccess(slot.url, slot.label);
   }
@@ -628,6 +639,7 @@ export class RpcManager {
       slot.url.includes("mainnet-beta.solana.com") || slot.url.includes("devnet.solana.com");
     const rateLimited = isRateLimitError(err);
     if (rateLimited) slot.last429AtMs = Date.now();
+    slot.recent429Streak = rateLimited ? slot.recent429Streak + 1 : 0;
     const baseMs = rateLimited
       ? isPublic || slot.isBackup
         ? 15_000
@@ -636,12 +648,19 @@ export class RpcManager {
         ? 15_000
         : 750;
     const backoffMs = Math.min(60_000, baseMs * Math.pow(2, slot.consecutiveFailures - 1));
-    slot.cooldownUntilMs = Date.now() + backoffMs;
+    const quarantined = rateLimited && slot.recent429Streak >= RPC_429_QUARANTINE_STRIKES;
+    const appliedMs = quarantined ? Math.max(backoffMs, RPC_429_QUARANTINE_MS) : backoffMs;
+    slot.cooldownUntilMs = Date.now() + appliedMs;
+    if (quarantined) {
+      console.warn(
+        `[RPC] Quarantining ${slot.label} for ${Math.round(appliedMs / 60_000)}m after ${slot.recent429Streak} consecutive 429s.`
+      );
+    }
     if (label && rateLimited) {
       const fragile = RpcManager.FRAGILE_BATCH_LABELS.has(label);
       this.blockLabel(slot, label, fragile ? 60_000 : 20_000);
     }
-    return backoffMs;
+    return appliedMs;
   }
 
   public async withReadConnection<T>(

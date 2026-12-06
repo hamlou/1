@@ -1208,8 +1208,12 @@ export class PositionScanner {
 
       if (simLiquidations.length === 0) return null;
 
-      const supplyInfo = getAllowedToken(meta.supplyToken.toBase58())!;
-      const borrowInfo = getAllowedToken(meta.borrowToken.toBase58())!;
+      const supplyInfo = this.resolveJupVaultTokenInfo(
+        meta.supplyToken.toBase58(),
+        meta.supplyDecimals
+      );
+      const borrowInfo = getAllowedToken(meta.borrowToken.toBase58());
+      if (!supplyInfo || !borrowInfo) return null;
       const debtPriceUsd = this.estimateTokenUsdPrice(borrowInfo.mint, borrowInfo.isStableUsd);
       const colPriceUsd = this.estimateTokenUsdPrice(supplyInfo.mint, supplyInfo.isStableUsd);
       if (debtPriceUsd <= 0) return null;
@@ -1431,6 +1435,26 @@ export class PositionScanner {
   // Jupiter Lend Scanner
   // ---------------------------------------------------------------------------
 
+  /**
+   * Resolve display/price metadata for a Jupiter Lend vault leg. Allowlisted tokens carry a
+   * symbol and stablecoin flag; any other mint is still usable if the vault metadata gives its
+   * decimals, so non-allowlisted collateral no longer hides the whole vault.
+   */
+  private resolveJupVaultTokenInfo(
+    mint: string,
+    decimals?: number
+  ): ReturnType<typeof getAllowedToken> {
+    const known = getAllowedToken(mint);
+    if (known) return known;
+    if (decimals === undefined || decimals === null) return undefined;
+    return {
+      mint,
+      symbol: mint.slice(0, 4) as unknown as NonNullable<ReturnType<typeof getAllowedToken>>["symbol"],
+      decimals,
+      isStableUsd: false,
+    };
+  }
+
   private async refreshJupiterPricesAndMeta(): Promise<void> {
     const now = Date.now();
 
@@ -1536,11 +1560,14 @@ export class PositionScanner {
 
       // ATA Rent Protection + T1 check (skip DEX smart vaults & non-allowlisted meme tokens)
       if (isDexVault(acc.vaultType)) continue;
-      if (!isAllowedTokenMint(supplyMintStr) || !isAllowedTokenMint(borrowMintStr)) continue;
+      // The borrow leg must stay on the allowlist (we have to repay it); collateral only needs
+      // known decimals, so unfamiliar vaults are discovered instead of silently skipped.
+      if (!isAllowedTokenMint(borrowMintStr)) continue;
 
       const meta = metaByVaultId.get(acc.vaultId);
-      const supplyTokenInfo = getAllowedToken(supplyMintStr)!;
-      const borrowTokenInfo = getAllowedToken(borrowMintStr)!;
+      const supplyTokenInfo = this.resolveJupVaultTokenInfo(supplyMintStr, meta?.supplyMintDecimals);
+      const borrowTokenInfo = getAllowedToken(borrowMintStr);
+      if (!supplyTokenInfo || !borrowTokenInfo) continue;
 
       nextCache.set(acc.vaultId, {
         vaultId: acc.vaultId,
@@ -1711,8 +1738,12 @@ export class PositionScanner {
         continue;
       }
 
-      const supplyInfo = getAllowedToken(meta.supplyToken.toBase58())!;
-      const borrowInfo = getAllowedToken(meta.borrowToken.toBase58())!;
+      const supplyInfo = this.resolveJupVaultTokenInfo(
+        meta.supplyToken.toBase58(),
+        meta.supplyDecimals
+      );
+      const borrowInfo = getAllowedToken(meta.borrowToken.toBase58());
+      if (!supplyInfo || !borrowInfo) continue;
       const bonusPct = meta.liquidationPenalty / 10; // e.g. 50 -> 5.0%
       const lookupTableAddresses = meta.lookupTable.equals(PublicKey.default)
         ? []
