@@ -1888,7 +1888,13 @@ export class LiquidationExecutor {
         const reservedWsolForTip = colIsWsol ? BigInt(tipLamports) : 0n;
         const swapInAmount = baseCollateralSwapIn - reservedWsolForTip;
 
-        if (swapInAmount <= 0n) return null;
+        if (swapInAmount <= 0n) {
+          console.warn(
+            `[Executor] ${candidate.targetId}: swap input rounds to zero raw (${candidate.expectedCollateralRaw.toString()} ${candidate.collateralSymbol}), skipping.`
+          );
+          this.lastAssemblySkipReason = "swap_amount_dust";
+          return null;
+        }
 
         const quote = await this.fetchJupiterQuote({
           inputMint: candidate.collateralMint,
@@ -2222,12 +2228,22 @@ export class LiquidationExecutor {
     }
 
     // Default ladder: full routing first, then tighten only if the tx must fit 1232 bytes.
-    const attempts = params.routeAttempts ?? [
+    const baseAttempts = params.routeAttempts ?? [
       { onlyDirectRoutes: "false", maxAccounts: "20" },
       { onlyDirectRoutes: "false", maxAccounts: "18" },
       { onlyDirectRoutes: "true", maxAccounts: "14" },
       { onlyDirectRoutes: "true", maxAccounts: "10" },
     ];
+
+    // A missing route is usually not caused by the account budget, so give every profile
+    // one retry with maxAccounts omitted (Jupiter picks its own budget) before giving up.
+    const attempts: Array<{ onlyDirectRoutes: string; maxAccounts?: string }> = [];
+    for (const opt of baseAttempts) {
+      attempts.push({ onlyDirectRoutes: opt.onlyDirectRoutes, maxAccounts: opt.maxAccounts });
+      if (opt.maxAccounts) {
+        attempts.push({ onlyDirectRoutes: opt.onlyDirectRoutes });
+      }
+    }
 
     let lastHttpErr: string | null = null;
     const failures: string[] = [];
@@ -2238,8 +2254,10 @@ export class LiquidationExecutor {
         amount: params.amountRaw.toString(),
         slippageBps: String(params.slippageBps),
         onlyDirectRoutes: opt.onlyDirectRoutes,
-        maxAccounts: opt.maxAccounts,
       });
+      if (opt.maxAccounts) {
+        qs.set("maxAccounts", opt.maxAccounts);
+      }
 
       try {
         const res = await fetch(`${this.config.jupiterSwapApiUrl}/quote?${qs.toString()}`, {
@@ -2248,7 +2266,7 @@ export class LiquidationExecutor {
         if (!res.ok) {
           lastHttpErr = `Quote HTTP ${res.status} ${res.statusText}`;
           failures.push(
-            `direct=${opt.onlyDirectRoutes},maxAccounts=${opt.maxAccounts}: ${lastHttpErr}`
+            `direct=${opt.onlyDirectRoutes},maxAccounts=${opt.maxAccounts ?? "auto"}: ${lastHttpErr}`
           );
           continue;
         }
@@ -2258,10 +2276,15 @@ export class LiquidationExecutor {
           this.recordJupiterSuccess();
           return data;
         }
+        // Jupiter can answer HTTP 200 with an error body; keep it so the log explains why.
+        lastHttpErr = `Quote body error: ${data.error ?? "empty outAmount"}`;
+        failures.push(
+          `direct=${opt.onlyDirectRoutes},maxAccounts=${opt.maxAccounts ?? "auto"}: ${lastHttpErr}`
+        );
       } catch (err) {
         lastHttpErr = err instanceof Error ? err.message : String(err);
         failures.push(
-          `direct=${opt.onlyDirectRoutes},maxAccounts=${opt.maxAccounts}: ${lastHttpErr}`
+          `direct=${opt.onlyDirectRoutes},maxAccounts=${opt.maxAccounts ?? "auto"}: ${lastHttpErr}`
         );
       }
     }

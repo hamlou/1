@@ -2566,10 +2566,20 @@ export class PositionScanner {
     const repayRatio = targetRepayUsd / pair.borrowUsd;
     const repayAmountLamports = pair.borrowAmountLamports.mul(repayRatio).floor();
     const repayAmountRaw = BigInt(repayAmountLamports.toFixed(0));
-    if (repayAmountRaw <= 0n) return null;
+    if (repayAmountRaw <= 0n) {
+      this.noteKaminoDrop(obligation.obligationAddress.toString(), healthFactor, "repay_raw_zero");
+      return null;
+    }
 
     const colPriceUsd = pair.depositReserve.getOracleMarketPrice().toNumber();
-    if (colPriceUsd <= 0) return null;
+    if (colPriceUsd <= 0) {
+      this.noteKaminoDrop(
+        obligation.obligationAddress.toString(),
+        healthFactor,
+        `no_collateral_price_${colToken.symbol}`
+      );
+      return null;
+    }
 
     const expectedCollateralUsd = targetRepayUsd * (1 + bonusFraction);
     const protocolLiquidationFeePct =
@@ -2607,6 +2617,11 @@ export class PositionScanner {
       isStableLoopPair(colToken.symbol, debtToken.symbol) &&
       pNet.netProfitUsd < this.config.stableLoopMinProfitUsd
     ) {
+      this.noteKaminoDrop(
+        obligation.obligationAddress.toString(),
+        healthFactor,
+        `stable_loop_${colToken.symbol}_${debtToken.symbol}_net_${pNet.netProfitUsd.toFixed(2)}_under_${this.config.stableLoopMinProfitUsd}`
+      );
       return null;
     }
 
