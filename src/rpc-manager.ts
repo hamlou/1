@@ -315,6 +315,9 @@ export class RpcManager {
     return this.heliusConnection;
   }
 
+  /** Provider-reported per-method batch caps, keyed `${label}|${endpointLabel}`. */
+  private readonly learnedAccountCaps = new Map<string, number>();
+
   /** Batch methods that some free endpoints reject; used only to pick a longer blocklist window. */
   private static readonly FRAGILE_BATCH_LABELS = new Set([
     "kaminoFetchObligations",
@@ -337,6 +340,28 @@ export class RpcManager {
 
   private blockLabel(slot: ReadEndpointSlot, label: string, ms: number): void {
     this.labelBlocklist.set(`${label}|${slot.url}`, Date.now() + ms);
+  }
+
+  /** Remember a provider's account-count cap parsed from "Too many inputs ... max N". */
+  private learnAccountCap(label: string, endpointLabel: string, err: unknown): void {
+    const match = /max\s+(\d+)/i.exec(err instanceof Error ? err.message : String(err));
+    if (!match) return;
+    const cap = Math.floor(Number(match[1]));
+    if (!Number.isFinite(cap) || cap < 1) return;
+    const key = `${label}|${endpointLabel}`;
+    if (this.learnedAccountCaps.get(key) === cap) return;
+    this.learnedAccountCaps.set(key, cap);
+    console.log(`[RPC] Learned cap ${cap} accounts for ${label} on ${endpointLabel}`);
+  }
+
+  /** Smallest learned per-request account cap for a method across endpoints, or null. */
+  public getLearnedAccountCap(label: string): number | null {
+    let cap: number | null = null;
+    for (const [key, value] of this.learnedAccountCaps.entries()) {
+      if (!key.startsWith(`${label}|`)) continue;
+      cap = cap === null ? value : Math.min(cap, value);
+    }
+    return cap;
   }
 
   /** Sliding 1s request budget per endpoint, so no single provider gets saturated. */
@@ -661,6 +686,7 @@ export class RpcManager {
         return result;
       } catch (err) {
         lastError = err;
+        this.learnAccountCap(label, slot.label, err);
         const rateLimited = isRateLimitError(err);
         if (rateLimited) {
           this.recordRpc429Metric(slot.label, label);

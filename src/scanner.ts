@@ -2289,6 +2289,19 @@ export class PositionScanner {
     pubkeys: Address[],
     instant: LedgerInstant
   ): Promise<KaminoObligation[]> {
+    // Start at or below any provider cap already learned, so a rejected
+    // 50-account request is not re-sent on every discovery pass.
+    const learnedCap = this.rpcManager.getLearnedAccountCap("kaminoFetchObligations");
+    if (learnedCap !== null && pubkeys.length > learnedCap) {
+      const merged: KaminoObligation[] = [];
+      for (const part of chunks(pubkeys, Math.max(1, learnedCap))) {
+        for (const ob of await this.fetchAndHydrateObligations(market, part, instant)) {
+          merged.push(ob);
+        }
+      }
+      return merged;
+    }
+
     try {
       return await this.hydrateObligationsStrict(market, pubkeys, instant);
     } catch (err) {
