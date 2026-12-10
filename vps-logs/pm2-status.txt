@@ -1,28 +1,37 @@
-pm2-logrotate            online   restarts=0
-tfc-api                  online   restarts=0
-tfc-api-next             online   restarts=0
-mb-5m                    stopped  restarts=0
-mb-1h                    stopped  restarts=0
-mb-dex                   stopped  restarts=0
-mb2-btc4h                stopped  restarts=0
-mb2-meme4h               stopped  restarts=0
-mb-champion              online   restarts=0
-mb-smc                   stopped  restarts=0
-mb-pump100               stopped  restarts=0
-mb-pump750               stopped  restarts=1
-mb-arena3                online   restarts=6
-mb-postgrad              online   restarts=0
-mb-judge-v3              online   restarts=0
-mb-judge-pg              online   restarts=0
-mb-tg                    online   restarts=0
-mb-gradml                online   restarts=0
-mb-pumpminer             online   restarts=0
-mb-pumpevo               online   restarts=0
-mb-gapscan               online   restarts=0
-mb-cexdex                online   restarts=0
-mb-minerlive             online   restarts=0
-mb-fundlive              online   restarts=0
-solana-longtail-arb      online   restarts=0
-whale-copy-sim           online   restarts=0
-solana-liquidator        online   restarts=6618
-solana-watchdog          stopped  restarts=4
+┌────┬────────────────────────┬─────────────┬─────────┬─────────┬──────────┬────────┬──────┬───────────┬──────────┬──────────┬──────────┬──────────┐
+│ id │ name                   │ namespace   │ version │ mode    │ pid      │ uptime │ ↺    │ status    │ cpu      │ mem      │ user     │ watching │
+├────┼────────────────────────┼─────────────┼─────────┼─────────┼──────────┼────────┼──────┼───────────┼──────────┼──────────┼──────────┼──────────┤
+│ 4  │ mb-1h                  │ default     │ N/A     │ fork    │ N/A      │ 0      │ 0    │ stopped   │ 0%       │ 0b       │ root     │ disabled │
+│ 3  │ mb-5m                  │ default     │ N/A     │ fork    │ N/A      │ 0      │ 0    │ stopped   │ 0%       │ 0b       │ root     │ disabled │
+│ 12 │ mb-arena3              │ default     │ N/A     │ fork    │ 1341892  │ 32h    │ 6    │ online    │ 50%      │ 361.4mb  │ root     │ disabled │
+│ 21 │ mb-cexdex              │ default     │ N/A     │ fork    │ 1269410  │ 39h    │ 0    │ online    │ 50%      │ 137.2mb  │ root     │ disabled │
+│ 8  │ mb-champion            │ default     │ N/A     │ fork    │ 1269339  │ 39h    │ 0    │ online    │ 0%       │ 136.1mb  │ root     │ disabled │
+│ 5  │ mb-dex                 │ default     │ N/A     │ fork    │ N/A      │ 0      │ 0    │ stopped   │ 0%       │ 0b       │ root     │ disabled │
+│ 23 │ mb-fundlive            │ default     │ N/A     │ fork    │ 1269448  │ 39h    │ 0    │ online    │ 0%       │ 100.5mb  │ root     │ disabled │
+│ 20 │ mb-gapscan             │ default     │ N/A     │ fork    │ 1269399  │ 39h    │ 0    │ online    │ 0%       │ 148.4mb  │ root     │ disabled │
+│ 17 │ mb-gradml              │ default     │ N/A     │ fork    │ 1269385  │ 39h    │ 0    │ online    │ 0%       │ 1.8mb    │ root     │ disabled │
+│ 15 │ mb-judge-pg            │ default     │ N/A     │ fork    │ 1269363  │ 39h    │ 0    │ online    │ 0%       │ 76.6mb   │ root     │ disabled │
+│ 14 │ mb-judge-v3            │ default     │ N/A     │ fork    │ 1269355  │ 39h    │ 0    │ online    │ 40%      │ 489.7mb  │ root     │ disabled │
+│ 22 │ mb-minerlive           │ default     │ N/A     │ fork    │ 1269427  │ 39h    │ 0    │ online    │ 0%       │ 92.1mb   │ root     │ disabled │
+│ 13 │ mb-postgrad            │ default     │ N/A     │ fork    │ 1269352  │ 39h    │ 0    │ online    │ 0%       │ 448.5mb  │ root     │ disabled │
+│ 10 │ mb-pump100             │ default     │ N/A     │ fork    │ N/A      │ 0      │ 0    │ stopped   │ 0%       │ 0b       │ root     │ disabled │
+│ 11 │ mb-pump750             │ default     │ N/A     │ fork    │ N/A      │ 0      │ 1    │ stopped   │ 0%       │ 0b       │ root     │ disabled │
+│ 19 │ mb-pumpevo             │ default     │ N/A     │ fork    │ 1269393  │ 39h    │ 0    │ online    │ 0%       │ 1.9mb    │ root     │ disabled │
+│ 18 │ mb-pumpminer           │ default     │ N/A     │ fork    │ 1269391  │ 39h    │ 0    │ online    │ 0%       │ 1.8mb    │ root     │ disabled │
+│ 9  │ mb-smc                 │ default     │ N/A     │ fork    │ N/A      │ 0      │ 0    │ stopped   │ 0%       │ 0b       │ root     │ disabled │
+│ 16 │ mb-tg                  │ default     │ N/A     │ fork    │ 1269382  │ 39h    │ 0    │ online    │ 0%       │ 90.5mb   │ root     │ disabled │
+│ 6  │ mb2-btc4h              │ default     │ N/A     │ fork    │ N/A      │ 0      │ 0    │ stopped   │ 0%       │ 0b       │ root     │ disabled │
+│ 7  │ mb2-meme4h             │ default     │ N/A     │ fork    │ N/A      │ 0      │ 0    │ stopped   │ 0%       │ 0b       │ root     │ disabled │
+│ 26 │ solana-liquidator      │ default     │ 1.0.0   │ fork    │ 1476745  │ 4m     │ 6620 │ online    │ 90%      │ 374.6mb  │ root     │ disabled │
+│ 24 │ solana-longtail-arb    │ default     │ 1.0.0   │ fork    │ 1269463  │ 39h    │ 0    │ online    │ 0%       │ 126.0mb  │ root     │ disabled │
+│ 27 │ solana-watchdog        │ default     │ 1.0.0   │ fork    │ 0        │ 0      │ 4    │ stopped   │ 0%       │ 0b       │ root     │ disabled │
+│ 1  │ tfc-api                │ default     │ 1.0.0   │ fork    │ 1269321  │ 39h    │ 0    │ online    │ 0%       │ 91.5mb   │ root     │ disabled │
+│ 2  │ tfc-api-next           │ default     │ 1.0.0   │ fork    │ 1269327  │ 39h    │ 0    │ online    │ 0%       │ 109.1mb  │ root     │ disabled │
+│ 25 │ whale-copy-sim         │ default     │ N/A     │ cluster │ 1269450  │ 39h    │ 0    │ online    │ 0%       │ 87.2mb   │ root     │ disabled │
+└────┴────────────────────────┴─────────────┴─────────┴─────────┴──────────┴────────┴──────┴───────────┴──────────┴──────────┴──────────┴──────────┘
+Module
+┌────┬──────────────────────────────┬───────────────┬──────────┬──────────┬──────┬──────────┬──────────┬──────────┐
+│ id │ module                       │ version       │ pid      │ status   │ ↺    │ cpu      │ mem      │ user     │
+├────┼──────────────────────────────┼───────────────┼──────────┼──────────┼──────┼──────────┼──────────┼──────────┤
+│ 0  │ pm2-logrotate                │ 3.0.1         │ 1269304  │ online   │ 0    │ 0%       │ 82.6mb   │ root     │
+└────┴──────────────────────────────┴───────────────┴──────────┴──────────┴──────┴──────────┴──────────┴──────────┘

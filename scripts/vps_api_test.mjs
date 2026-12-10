@@ -65,7 +65,7 @@ async function probe(area, name, url, init = {}) {
   }
 }
 
-function rpc(s, method, params = []) {
+function rpc(method, params = []) {
   return {
     method: "POST",
     headers: { "content-type": "application/json" },

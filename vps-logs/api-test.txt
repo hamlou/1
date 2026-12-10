@@ -1,0 +1,49 @@
+
+=== RPC READ ENDPOINTS (from RPC_ENDPOINTS) ===
+OK   | rpc         | health solana-mainnet.core.chainstack.com |   954ms | HTTP 200 | result ok
+OK   | rpc         | slot   solana-mainnet.core.chainstack.com |   100ms | HTTP 200 | result ok
+OK   | rpc         | accounts solana-mainnet.core.chainstack.com |    39ms | HTTP 200 | result ok
+OK   | rpc         | health solana-rpc.publicnode.com |    91ms | HTTP 200 | result ok
+OK   | rpc         | slot   solana-rpc.publicnode.com |    50ms | HTTP 200 | result ok
+OK   | rpc         | accounts solana-rpc.publicnode.com |    32ms | HTTP 200 | result ok
+
+=== HELIUS ===
+OK   | helius      | rpc getHealth              |   194ms | HTTP 200 | result ok
+OK   | helius      | rpc getSlot                |   121ms | HTTP 200 | result ok
+OK   | helius      | sender getHealth           |    77ms | HTTP 200 | result ok
+
+=== JUPITER SWAP (quotes only) ===
+OK   | jupiter     | quote USDC->JitoSOL $1     |   242ms | HTTP 200 | keys=inputMint,inAmount,outputMint,outAmount
+OK   | jupiter     | quote JitoSOL->USDC        |   289ms | HTTP 200 | keys=inputMint,inAmount,outputMint,outAmount
+
+=== KAMINO API ===
+FAIL | kamino      | reserves 7u3HeH            |   500ms | fetch failed
+
+=== JUPITER LEND API ===
+OK   | juplend     | lite-api vaults            |   320ms | HTTP 200 | items=89
+OK   | juplend     | api.jup.ag vaults          |   436ms | HTTP 200 | items=89
+
+=== JITO ===
+OK   | jito        | getTipAccounts             |   292ms | HTTP 200 | result ok
+
+=== PYTH HERMES ===
+OK   | pyth        | price_feeds                |   346ms | HTTP 200 | items=8
+
+=== TELEGRAM ===
+OK   | telegram    | getMe                      |   145ms | HTTP 200 | result ok
+
+=== WALLET BALANCES (mainnet) ===
+FAIL | wallet      | DRY_RUN_WALLET             |     0ms | not set
+OK   | wallet      | PHANTOM(MAIN) lamports     |     8ms | HTTP 200 | result ok
+
+=== SUMMARY: 17/19 passed ===
+FAILED:
+  - kamino / reserves 7u3HeH: fetch failed
+  - wallet / DRY_RUN_WALLET: not set
+
+Endpoints used:
+  rpc: https://solana-mainnet.core.chainstack.com/<key>
+  rpc: https://solana-rpc.publicnode.com
+  helius: https://mainnet.helius-rpc.com/?api-key=<key>
+  sender: https://beta.helius-rpc.com/fast?api-key=<key>
+  jupiter: https://lite-api.jup.ag/swap/v1
