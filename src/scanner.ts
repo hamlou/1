@@ -65,7 +65,7 @@ const JUPITER_PRICE_CACHE_TTL_MS = 60_000;
 const HOT_WATCHLIST_HF_THRESHOLD = 1 / 0.95; // Within 5% of liquidation threshold
 const HOT_EVAL_DEBOUNCE_MS = 1500;
 const ACCRUAL_WATCH_MIN_HF = 1.0;
-const ACCRUAL_WATCH_MAX_HF = 1.0015;
+const ACCRUAL_WATCH_MAX_HF = 1.005;
 const ACCRUAL_SNIPER_INTERVAL_MS = 500;
 const SECONDS_PER_YEAR = 31_536_000;
 const NULL_PUBKEY = "11111111111111111111111111111111";
@@ -1456,7 +1456,7 @@ export class PositionScanner {
     if (decimals === undefined || decimals === null) return undefined;
     return {
       mint,
-      symbol: mint.slice(0, 4) as unknown as NonNullable<ReturnType<typeof getAllowedToken>>["symbol"],
+      symbol: mint.slice(0, 12) as unknown as NonNullable<ReturnType<typeof getAllowedToken>>["symbol"],
       decimals,
       isStableUsd: false,
     };
@@ -1501,7 +1501,7 @@ export class PositionScanner {
     }
 
     const program = getVaultsProgram({
-      connection: this.rpcManager.getExecutionConnection(),
+      connection: this.rpcManager.getReadConnection(),
       signer: this.config.wallet.publicKey,
       market: this.config.jupiterLendMarket,
     });
@@ -1611,8 +1611,8 @@ export class PositionScanner {
       this.jupStartupPrinted = true;
       const estTipUsd = 0.001;
       for (const m of nextCache.values()) {
-        const supplySym = getAllowedToken(m.supplyToken.toBase58())?.symbol ?? m.supplyToken.toBase58().slice(0, 4);
-        const borrowSym = getAllowedToken(m.borrowToken.toBase58())?.symbol ?? m.borrowToken.toBase58().slice(0, 4);
+        const supplySym = getAllowedToken(m.supplyToken.toBase58())?.symbol ?? m.supplyToken.toBase58().slice(0, 12);
+        const borrowSym = getAllowedToken(m.borrowToken.toBase58())?.symbol ?? m.borrowToken.toBase58().slice(0, 12);
         const penaltyFrac = m.liquidationPenalty / 1000;
         const swapCostFrac = m.supplyToken.equals(m.borrowToken) ? 0 : 0.0005;
         const netMarginFrac = penaltyFrac - swapCostFrac;
@@ -1682,7 +1682,7 @@ export class PositionScanner {
     }
 
     const program = getVaultsProgram({
-      connection: this.rpcManager.getExecutionConnection(),
+      connection: this.rpcManager.getReadConnection(),
       signer: this.config.wallet.publicKey,
       market: this.config.jupiterLendMarket,
     });
@@ -1970,9 +1970,9 @@ export class PositionScanner {
     const existing = this.kaminoMarkets.get(marketAddr);
 
     if (!existing) {
-      const heliusKitRpc = createSolanaRpc(this.config.heliusRpcUrl);
+      const readKitRpc = createSolanaRpc(this.rpcManager.getReadRpcUrl());
       const market = await KaminoMarket.load(
-        heliusKitRpc,
+        readKitRpc,
         address(marketAddr),
         DEFAULT_RECENT_SLOT_DURATION_MS
       );

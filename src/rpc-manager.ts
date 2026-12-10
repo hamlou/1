@@ -59,6 +59,9 @@ function maskUrl(url: string): string {
     if (u.searchParams.has("api-key")) {
       u.searchParams.set("api-key", "***");
     }
+    if (u.searchParams.has("api_key")) {
+      u.searchParams.set("api_key", "***");
+    }
     const parts = u.pathname.split("/").filter(Boolean);
     if (parts.length > 0 && parts[parts.length - 1].length > 16) {
       parts[parts.length - 1] = `${parts[parts.length - 1].slice(0, 6)}***`;
@@ -82,6 +85,10 @@ function inferEndpointWeight(url: string): number {
     return 3;
   }
   if (lower.includes("chainstack") || lower.includes("ankr")) return 2;
+  if (lower.includes("publicnode")) return 2;
+  if (lower.includes("tatum")) return 3;
+  if (lower.includes("getblock")) return 2;
+  if (lower.includes("nolimitnodes")) return 2;
   return 2;
 }
 
@@ -91,6 +98,8 @@ function inferEndpointRpsCap(url: string, fallbackRps: number): number {
   if (lower.includes("alchemy")) return 7;
   if (lower.includes("chainstack")) return 4;
   if (lower.includes("ankr")) return 5;
+  if (lower.includes("publicnode")) return 5;
+  if (lower.includes("tatum")) return 3;
   return fallbackRps;
 }
 
@@ -125,8 +134,15 @@ function extractHttpStatus(err: unknown): number | null {
 }
 
 function isAuthError(err: unknown, httpStatus: number | null): boolean {
-  if (httpStatus === 401 || httpStatus === 403) return true;
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  // A 403 caused by an account-count cap (e.g. publicnode's 10-account limit) is not an auth failure.
+  if (msg.includes("maximum of") || msg.includes("too many inputs") || msg.includes("too many accounts")) {
+    return false;
+  }
+  if (httpStatus === 401) return true;
+  if (httpStatus === 403) {
+    return msg.includes("unauthorized") || msg.includes("forbidden") || msg.includes("invalid api key") || msg.includes("access denied");
+  }
   return msg.includes("unauthorized") || msg.includes("forbidden") || msg.includes("invalid api key");
 }
 
@@ -186,7 +202,15 @@ export class RpcManager {
 
   /** Dedicated Helius connection reserved exclusively for simulateTransaction, sendTransaction & wallet checks. */
   private readonly heliusConnection: Connection;
+  /** Read-only connection built from RPC_ENDPOINTS (never the Helius send endpoint). */
+  private readonly readConnection: Connection;
+  private readonly readRpcUrl: string;
   private readonly heliusUrl: string;
+  private readonly heliusSenderUrl: string;
+  private readonly heliusSenderEnabled: boolean;
+  private readonly beamUrl: string;
+  private readonly beamApiKey: string;
+  private readonly beamEnabled: boolean;
   private readonly heliusGate: EndpointGate;
   private readonly readGates = new Map<string, EndpointGate>();
   private readonly altCache = new Map<string, { value: AddressLookupTableAccount; expiresAt: number }>();
@@ -200,14 +224,39 @@ export class RpcManager {
   constructor(
     config: Pick<
       BotConfig,
-      "readRpcEndpoints" | "heliusRpcUrl" | "rpcBackupEndpoints" | "rpcMaxRpsPerEndpoint" | "rpcBackupMaxRps" | "rpc429CooldownMs"
+      | "readRpcEndpoints"
+      | "heliusRpcUrl"
+      | "heliusApiKey"
+      | "heliusSenderUrl"
+      | "heliusSenderEnabled"
+      | "beamEnabled"
+      | "beamUrl"
+      | "beamApiKey"
+      | "rpcBackupEndpoints"
+      | "rpcMaxRpsPerEndpoint"
+      | "rpcBackupMaxRps"
+      | "rpc429CooldownMs"
     >
   ) {
     this.maxRpsPerEndpoint = Math.max(1, config.rpcMaxRpsPerEndpoint);
     this.backupMaxRps = Math.max(1, config.rpcBackupMaxRps);
     this.cooldown429Ms = Math.max(500, config.rpc429CooldownMs);
     this.heliusUrl = config.heliusRpcUrl;
+    this.heliusSenderUrl = config.heliusSenderUrl;
+    this.heliusSenderEnabled = config.heliusSenderEnabled;
+    this.beamUrl = config.beamUrl;
+    this.beamApiKey = config.beamApiKey;
+    this.beamEnabled = config.beamEnabled;
     this.heliusConnection = new Connection(this.heliusUrl, {
+      commitment: "confirmed",
+      confirmTransactionInitialTimeout: 45_000,
+      disableRetryOnRateLimit: true,
+    });
+
+    const readUrl =
+      config.readRpcEndpoints.find((url) => url !== this.heliusUrl) ?? this.heliusUrl;
+    this.readRpcUrl = readUrl;
+    this.readConnection = new Connection(readUrl, {
       commitment: "confirmed",
       confirmTransactionInitialTimeout: 45_000,
       disableRetryOnRateLimit: true,
@@ -320,6 +369,16 @@ export class RpcManager {
 
   public getExecutionConnection(): Connection {
     return this.heliusConnection;
+  }
+
+  /** Reads (market load, vault states) use RPC_ENDPOINTS, not the Helius send path. */
+  public getReadConnection(): Connection {
+    return this.readConnection;
+  }
+
+  /** Same read endpoint as a plain URL, for SDK clients that take a url. */
+  public getReadRpcUrl(): string {
+    return this.readRpcUrl;
   }
 
   /** Provider-reported per-method batch caps, keyed `${label}|${endpointLabel}`. */
@@ -807,7 +866,8 @@ export class RpcManager {
       return res;
     } catch (err) {
       this.recordProviderFailure(this.heliusUrl, err);
-      throw err;
+      console.warn("[RPC] Helius getLatestBlockhash failed; using read endpoint.");
+      return this.readConnection.getLatestBlockhash(commitment);
     }
   }
 
@@ -819,7 +879,10 @@ export class RpcManager {
       return lamports / 1e9;
     } catch (err) {
       this.recordProviderFailure(this.heliusUrl, err);
-      throw err;
+      // A quota-dead Helius key must not crash the bot at boot.
+      console.warn("[RPC] Helius getBalance failed; using read endpoint.");
+      const lamports = await this.readConnection.getBalance(pubkey, "confirmed");
+      return lamports / 1e9;
     }
   }
 
@@ -886,6 +949,133 @@ export class RpcManager {
       );
     }
 
+    return signature;
+  }
+
+  public isHeliusSenderEnabled(): boolean {
+    return this.heliusSenderEnabled && this.heliusSenderUrl.length > 0;
+  }
+
+  /**
+   * Send a signed transaction via Helius Sender (multi-path staked routing).
+   * Returns the transaction signature. Mainnet only; caller must confirm separately.
+   */
+  public async sendTransactionViaSender(tx: VersionedTransaction): Promise<string> {
+    if (!this.isHeliusSenderEnabled()) {
+      throw new Error("Helius Sender is not enabled");
+    }
+    const body = {
+      jsonrpc: "2.0",
+      id: Date.now(),
+      method: "sendTransaction",
+      params: [Buffer.from(tx.serialize()).toString("base64"), { encoding: "base64", skipPreflight: true, maxRetries: 0 }],
+    };
+    const res = await fetch(this.heliusSenderUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    let json: { result?: string; error?: { message?: string } };
+    try {
+      json = JSON.parse(text);
+    } catch {
+      throw new Error(`Helius Sender non-JSON reply: ${text.slice(0, 120)}`);
+    }
+    if (json.error) {
+      throw new Error(json.error.message || "Helius Sender error");
+    }
+    if (!json.result) {
+      throw new Error("Helius Sender returned no signature");
+    }
+    return json.result;
+  }
+
+  /**
+   * Send via Helius Sender then confirm via the dedicated Helius connection.
+   */
+  public async sendAndConfirmTransactionViaSender(
+    tx: VersionedTransaction,
+    blockhashInfo: { blockhash: string; lastValidBlockHeight: number }
+  ): Promise<string> {
+    const signature = await this.sendTransactionViaSender(tx);
+    const confirmation = await this.heliusConnection.confirmTransaction(
+      {
+        signature,
+        blockhash: blockhashInfo.blockhash,
+        lastValidBlockHeight: blockhashInfo.lastValidBlockHeight,
+      },
+      "confirmed"
+    );
+    if (confirmation.value.err) {
+      throw new Error(
+        `Transaction ${signature} failed on-chain: ${JSON.stringify(confirmation.value.err)}`
+      );
+    }
+    return signature;
+  }
+
+  public isBeamEnabled(): boolean {
+    return this.beamEnabled && this.beamUrl.length > 0 && this.beamApiKey.length > 0;
+  }
+
+  /**
+   * Send a signed transaction via RPC Fast Beam (staked send path, beta).
+   * Returns the transaction signature. Caller must confirm separately.
+   */
+  public async sendTransactionViaBeam(tx: VersionedTransaction): Promise<string> {
+    if (!this.isBeamEnabled()) {
+      throw new Error("Beam is not enabled");
+    }
+    const url = `${this.beamUrl}/?api_key=${encodeURIComponent(this.beamApiKey)}&mode=fastest`;
+    const body = {
+      jsonrpc: "2.0",
+      id: Date.now(),
+      method: "sendTransaction",
+      params: [Buffer.from(tx.serialize()).toString("base64"), { encoding: "base64", skipPreflight: true }],
+    };
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Token": this.beamApiKey },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    let json: { result?: string; error?: { message?: string } };
+    try {
+      json = JSON.parse(text);
+    } catch {
+      throw new Error(`Beam non-JSON reply: ${text.slice(0, 120)}`);
+    }
+    if (json.error) {
+      throw new Error(json.error.message || "Beam error");
+    }
+    if (!json.result) {
+      throw new Error("Beam returned no signature");
+    }
+    return json.result;
+  }
+
+  /**
+   * Send via Beam then confirm via the dedicated Helius connection.
+   */
+  public async sendAndConfirmTransactionViaBeam(
+    tx: VersionedTransaction,
+    blockhashInfo: { blockhash: string; lastValidBlockHeight: number }
+  ): Promise<string> {
+    const signature = await this.sendTransactionViaBeam(tx);
+    const confirmation = await this.heliusConnection.confirmTransaction(
+      {
+        signature,
+        blockhash: blockhashInfo.blockhash,
+        lastValidBlockHeight: blockhashInfo.lastValidBlockHeight,
+      },
+      "confirmed"
+    );
+    if (confirmation.value.err) {
+      throw new Error(
+        `Transaction ${signature} failed on-chain: ${JSON.stringify(confirmation.value.err)}`
+      );
+    }
     return signature;
   }
 

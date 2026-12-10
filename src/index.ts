@@ -1,5 +1,6 @@
 import { ALLOWED_TOKENS, loadConfig } from "./config.js";
 import { DexArbScanner } from "./dex-arb.js";
+import { PaperMarketBringer } from "./paper-bringer.js";
 import { LiquidationExecutor } from "./executor.js";
 import { TelegramNotifier } from "./notifier.js";
 import { RpcManager } from "./rpc-manager.js";
@@ -30,9 +31,9 @@ async function main(): Promise<void> {
     );
   }
 
-  if (!config.dryRun && startingSolBalance < 0.015) {
+  if (!config.dryRun && startingSolBalance < 0.005) {
     console.warn(
-      `[Boot] WARNING: Live mode enabled with low SOL balance (${startingSolBalance.toFixed(6)} SOL). Keep at least 0.02-0.05 SOL for gas & ATA rent.`
+      `[Boot] WARNING: Live mode enabled with very low SOL balance (${startingSolBalance.toFixed(6)} SOL). Keep at least 0.006 SOL for gas & ATA rent.`
     );
   }
 
@@ -67,6 +68,7 @@ async function main(): Promise<void> {
   const scanner = new PositionScanner(config, rpcManager);
   const executor = new LiquidationExecutor(config, rpcManager, notifier, startingSolBalance);
   const dexArbScanner = new DexArbScanner(config, rpcManager, executor);
+  const paperBringer = new PaperMarketBringer(config, rpcManager, executor);
 
   let running = true;
   let scannerPaused = false;
@@ -149,6 +151,9 @@ async function main(): Promise<void> {
 
       // Non-blocking optional DEX spread scanner hook (disabled by default via DEX_ARB_ENABLED=false)
       dexArbScanner.tick();
+
+      // Paper-mode market bringer: source real Jupiter quotes into a paper win (DRY_RUN only)
+      paperBringer.tick();
 
       // Pre-warm ALTs for near-liquidation (< 1.02 HF) candidates so execution is instant
       if (summary.preStaged.length > 0) {

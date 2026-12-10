@@ -6,3 +6,6 @@ data/
 *.log
 keypair.json
 wallet.json
+health-status.json
+kamino-watchlist.json
+watchdog-state.json

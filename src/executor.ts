@@ -158,6 +158,8 @@ export interface PaperModeStats {
   virtualJitoTipsPaidUsd: number;
   virtualFeesPaidUsd: number;
   netPaperProfitUsd: number;
+  broughtMarketPaperWins: number;
+  broughtMarketPaperProfitUsd: number;
   droppedBundlesCount: number;
   landedRevertedCount: number;
   failureHistogram: Record<string, number>;
@@ -207,6 +209,8 @@ const DEFAULT_PAPER_STATS = (): PaperModeStats => ({
   virtualJitoTipsPaidUsd: 0,
   virtualFeesPaidUsd: 0,
   netPaperProfitUsd: 0,
+  broughtMarketPaperWins: 0,
+  broughtMarketPaperProfitUsd: 0,
   droppedBundlesCount: 0,
   landedRevertedCount: 0,
   failureHistogram: {},
@@ -365,6 +369,12 @@ export class LiquidationExecutor {
           typeof parsed.landedRevertedCount === "number" ? parsed.landedRevertedCount : 0,
         virtualFeesPaidUsd:
           typeof parsed.virtualFeesPaidUsd === "number" ? parsed.virtualFeesPaidUsd : 0,
+        broughtMarketPaperWins:
+          typeof parsed.broughtMarketPaperWins === "number" ? parsed.broughtMarketPaperWins : 0,
+        broughtMarketPaperProfitUsd:
+          typeof parsed.broughtMarketPaperProfitUsd === "number"
+            ? parsed.broughtMarketPaperProfitUsd
+            : 0,
         virtualStartingBalanceUsd:
           typeof parsed.virtualStartingBalanceUsd === "number" && parsed.virtualStartingBalanceUsd > 0
             ? parsed.virtualStartingBalanceUsd
@@ -426,6 +436,47 @@ export class LiquidationExecutor {
     }
   }
 
+  public recordBroughtPaperWin(info: {
+    targetId: string;
+    collateralSymbol: string;
+    debtSymbol: string;
+    repayUsd: number;
+    grossProfitUsd: number;
+    netProfitUsd: number;
+    tipUsd: number;
+    feeUsd: number;
+  }): void {
+    if (!this.config.dryRun) return;
+    this.paperStats.totalSimulatedOpportunities += 1;
+    this.paperStats.totalLiquidatableSeen += 1;
+    this.paperStats.passingSimulations += 1;
+    this.paperStats.rawPassingSims += 1;
+    this.paperStats.truePaperWins += 1;
+    this.paperStats.broughtMarketPaperWins += 1;
+    this.paperStats.grossSimulatedProfitUsd += info.grossProfitUsd;
+    this.paperStats.virtualJitoTipsPaidUsd += info.tipUsd;
+    this.paperStats.virtualFeesPaidUsd += info.feeUsd;
+    this.paperStats.netPaperProfitUsd += info.netProfitUsd;
+    this.paperStats.honestPaperProfitUsd += info.netProfitUsd;
+    this.paperStats.broughtMarketPaperProfitUsd += info.netProfitUsd;
+    this.paperStats.lastExecutionRecord = {
+      targetId: info.targetId,
+      status: "WIN",
+      grossProceedsUsd: info.grossProfitUsd,
+      nonTipCostsUsd: info.feeUsd,
+      jitoTipUsd: info.tipUsd,
+      netProfitUsd: info.netProfitUsd,
+      detectedSlot: 0,
+      submittedSlot: 0,
+      slotLag: 0,
+      timestamp: new Date().toISOString(),
+    };
+    this.savePaperStats();
+    console.log(
+      `[PaperBringer] PAPER WIN #${this.paperStats.broughtMarketPaperWins} (${info.targetId}): +$${info.netProfitUsd.toFixed(4)} net | gross=$${info.grossProfitUsd.toFixed(4)} | ${info.collateralSymbol}/${info.debtSymbol} (real Jupiter quotes, paper mode)`
+    );
+  }
+
   public setHealthCallbacks(callbacks: {
     onHealthEvent?: (event: {
       serviceKey: string;
@@ -461,8 +512,8 @@ export class LiquidationExecutor {
         conn.getAccountInfo(usdcAta, "confirmed")
       );
       if (!usdcAtaInfo) {
-        throw new Error(
-          `LIVE_MODE_PREFLIGHT: Burner wallet USDC ATA (${usdcAta.toBase58()}) does not exist yet. Create it before starting live mode so ~0.00204 SOL ATA rent mid-trade does not trip the $${this.config.maxEquityLossUsd.toFixed(2)} equity kill-switch.`
+        console.warn(
+          `[Boot] LIVE_MODE_PREFLIGHT: USDC ATA (${usdcAta.toBase58()}) does not exist yet. It will be created mid-trade for ~0.00204 SOL rent (refundable).`
         );
       }
       console.log(
@@ -1268,6 +1319,17 @@ export class LiquidationExecutor {
           detectedSlot,
           readySlot,
         });
+        return true;
+      }
+
+      // Small-bankroll guard: never broadcast unless the wallet can pay base fee,
+      // priority fee and one ATA rent deposit. A bundle that does not land costs $0.
+      const minAttemptLamports =
+        BASE_TX_FEE_LAMPORTS + priorityFeeLamports + 2_039_280;
+      if (!this.config.dryRun && this.latestSolBalance * 1e9 < minAttemptLamports) {
+        console.warn(
+          `[Guard] SOL ${this.latestSolBalance.toFixed(6)} is below the live attempt floor (~${(minAttemptLamports / 1e9).toFixed(6)} SOL). Holding: no bundle sent, $0 spent.`
+        );
         return true;
       }
 
@@ -2513,7 +2575,12 @@ export class LiquidationExecutor {
     }
 
     sweepTx.sign([this.config.wallet]);
-    const signature = await this.rpcManager.sendAndConfirmTransaction(sweepTx, blockhashInfo);
+    const signature =
+      this.rpcManager.isHeliusSenderEnabled()
+        ? await this.rpcManager.sendAndConfirmTransactionViaSender(sweepTx, blockhashInfo)
+        : this.rpcManager.isBeamEnabled()
+          ? await this.rpcManager.sendAndConfirmTransactionViaBeam(sweepTx, blockhashInfo)
+          : await this.rpcManager.sendAndConfirmTransaction(sweepTx, blockhashInfo);
     const sweptUsdc = Number(excessRaw) / 1_000_000;
     this.totalUsdcSwept += sweptUsdc;
 

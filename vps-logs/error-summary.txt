@@ -1,0 +1,25 @@
+  25123  Scan error: 429 Too Many Requests: max usage reached
+  23425  Scan error: HTTP error (429): Too Many Requests
+    554 
+    415  Helius getLatestBlockhash failed; using read endpoint.
+    291  kaminoFetchObligations hit HTTP 403 error on https://solana-rpc.publicnode.com/ (attempt 1/4)
+    277 Cooldown: next identical alert suppressed for 10 minutes until recovery.
+    133 ⚠️ [DRY_RUN] RATE LIMIT ALERT: Helius RPC
+    127 ⚠️ [DRY_RUN] HEALTH ALERT: Helius Hot Pyth WebSocket
+     77  Scan error: 429 Too Many Requests: max usage reached Error: 429 Too Many Requests: max usage reached |     at ClientBrowser.callServer (/opt/solana-liquidator/node_modules/@solana/web3.js/src/connection.ts:1733:18) |     at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+     29  Polling error (retrying in 3s): fetch failed
+     15 🚨 [DRY_RUN] AUTH FAILURE: https://solana-rpc.publicnode.com/
+     15 https://solana-rpc.publicnode.com/ returned 403 error: HTTP error (403): Forbidden
+     13 ◇ injected env (36) from .env
+      8 Helius RPC hit 5 consecutive 429 rate-limit errors.
+      8  No WALLET_PRIVATE_KEY/WALLET_KEYPAIR_PATH configured. Using ephemeral read-only signer for DRY_RUN=true simulations.
+      8  Helius getBalance failed; using read endpoint.
+      7  Helius WebSocket connect timeout (15s); closing and retrying.
+      7  Error: failed to get balance of account GCRJD52pGwcCSs4oswYxTBCPatxY1P6WpxCC9R9zty6r: Error: 429 Too Many Requests: max usage reached
+      7  Background discovery error (DxXdAyU3): 429 Too Many Requests: max usage reached
+      7  Background discovery error (ByYiZxp8): 429 Too Many Requests: max usage reached
+      7  Background discovery error (7u3HeHxY): 429 Too Many Requests: max usage reached
+      7     at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+      7     at e (/opt/solana-liquidator/node_modules/@solana/web3.js/src/connection.ts:3367:15)
+      7     at async main (/opt/solana-liquidator/src/index.ts:24:9)
+      7     at async RpcManager.getWalletSolBalance (/opt/solana-liquidator/src/rpc-manager.ts:876:24)

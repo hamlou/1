@@ -149,6 +149,11 @@ export interface BotConfig {
   heliusRpcUrl: string;
   heliusWsUrl: string;
   heliusApiKey: string;
+  heliusSenderUrl: string;
+  heliusSenderEnabled: boolean;
+  beamEnabled: boolean;
+  beamUrl: string;
+  beamApiKey: string;
   readRpcEndpoints: string[];
   rpcBackupEndpoints: string[];
   rpcMaxRpsPerEndpoint: number;
@@ -366,6 +371,31 @@ export function loadConfig(): BotConfig {
   const dryRun = parseBoolean(process.env.DRY_RUN, true);
   const cluster = parseCluster(process.env.SOLANA_CLUSTER);
   const { url: heliusRpcUrl, wsUrl: heliusWsUrl, apiKey: heliusApiKey } = resolveHeliusUrl(cluster);
+  const heliusSenderEnabled = parseBoolean(process.env.HELIUS_SENDER_ENABLED, true);
+  const heliusSenderUrlRaw = process.env.HELIUS_SENDER_URL?.trim() || "https://beta.helius-rpc.com/fast";
+
+  // Beam (RPC Fast staked send, beta) — opt-in; not enabled by default because entitlement/pricing is unverified.
+  const beamEnabled = parseBoolean(process.env.BEAM_ENABLED, false);
+  const beamUrl = (process.env.BEAM_URL?.trim() || "https://beam.rpcfast.com").replace(/\/+$/, "");
+  let beamApiKey = process.env.BEAM_API_KEY?.trim() || "";
+  if (!beamApiKey) {
+    // Reuse the api_key already embedded in the RPC Fast endpoint, if present.
+    for (const ep of resolveReadEndpoints(cluster, heliusRpcUrl)) {
+      try {
+        const u = new URL(ep);
+        const k = u.searchParams.get("api_key") || u.searchParams.get("api-key");
+        if (k) {
+          beamApiKey = k;
+          break;
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+  const heliusSenderUrl = heliusSenderUrlRaw.includes("api-key=")
+    ? heliusSenderUrlRaw
+    : `${heliusSenderUrlRaw}${heliusSenderUrlRaw.includes("?") ? "&" : "?"}api-key=${heliusApiKey}`;
   const readRpcEndpoints = resolveReadEndpoints(cluster, heliusRpcUrl);
   const rpcBackupEndpoints = resolveBackupEndpoints();
   const rpcMaxRpsPerEndpoint = parsePositiveInt(process.env.RPC_MAX_RPS_PER_ENDPOINT, 6);
@@ -538,6 +568,11 @@ export function loadConfig(): BotConfig {
     heliusRpcUrl,
     heliusWsUrl,
     heliusApiKey,
+    heliusSenderUrl,
+    heliusSenderEnabled,
+    beamEnabled,
+    beamUrl,
+    beamApiKey,
     readRpcEndpoints,
     rpcBackupEndpoints,
     rpcMaxRpsPerEndpoint,
