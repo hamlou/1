@@ -3,6 +3,7 @@ import path from "node:path";
 import { Keypair, PublicKey } from "@solana/web3.js";
 import bs58 from "bs58";
 import dotenv from "dotenv";
+import { isLivePhraseValid } from "./mode-guard.js";
 
 dotenv.config();
 
@@ -145,6 +146,8 @@ export type JupiterLendMarket = "main" | "ethena" | "galaxy";
 
 export interface BotConfig {
   dryRun: boolean;
+  /** True only when DRY_RUN=false is paired with a valid LIVE_MODE_CONFIRM_PHRASE. */
+  liveModeConfirmed: boolean;
   cluster: SolanaCluster;
   heliusRpcUrl: string;
   heliusWsUrl: string;
@@ -369,6 +372,7 @@ export function getAllowedToken(mint: string): AllowedToken | undefined {
 
 export function loadConfig(): BotConfig {
   const dryRun = parseBoolean(process.env.DRY_RUN, true);
+  const liveModeConfirmed = isLivePhraseValid(process.env.LIVE_MODE_CONFIRM_PHRASE);
   const cluster = parseCluster(process.env.SOLANA_CLUSTER);
   const { url: heliusRpcUrl, wsUrl: heliusWsUrl, apiKey: heliusApiKey } = resolveHeliusUrl(cluster);
   const heliusSenderEnabled = parseBoolean(process.env.HELIUS_SENDER_ENABLED, true);
@@ -502,7 +506,7 @@ export function loadConfig(): BotConfig {
   );
 
   const jupiterSwapApiUrl = (
-    process.env.JUPITER_SWAP_API_URL?.trim() || "https://lite-api.jup.ag/swap/v1"
+    process.env.JUPITER_SWAP_API_URL?.trim() || "https://api.jup.ag/swap/v1"
   ).replace(/\/+$/, "");
   const jupiterApiKey = process.env.JUPITER_API_KEY?.trim() ?? "";
   const jupiterLendMarket = parseJupiterMarket(process.env.JUPITER_LEND_MARKET);
@@ -564,6 +568,7 @@ export function loadConfig(): BotConfig {
 
   return {
     dryRun,
+    liveModeConfirmed,
     cluster,
     heliusRpcUrl,
     heliusWsUrl,

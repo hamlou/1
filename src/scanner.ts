@@ -197,6 +197,7 @@ export class PositionScanner {
   private jupMetaDecodedCache = new Map<string, any>();
   private jupTokenPricesUsd = new Map<string, number>();
   private jupPricesLoadedAt = 0;
+  private jupPriceWarnedAt = 0;
 
   private kaminoMarkets = new Map<string, KaminoMarketState>();
   private kaminoDiscoveryInFlight = false;
@@ -1492,10 +1493,18 @@ export class PositionScanner {
           }
           this.jupPricesLoadedAt = now;
         } catch (err) {
-          console.warn(
-            "[Scanner:JupiterLend] API price cache skipped (using on-chain/swap quotes):",
-            err instanceof Error ? err.message : String(err)
-          );
+          // Throttle failed refreshes: without this the TTL never advances and
+          // every scan re-hits the API, which turns one 429 into thousands.
+          this.jupPricesLoadedAt = now;
+          const msg = err instanceof Error ? err.message : String(err);
+          if (now - this.jupPriceWarnedAt > 60_000) {
+            this.jupPriceWarnedAt = now;
+            console.warn(
+              "[Scanner:JupiterLend] API price cache skipped (using on-chain/swap quotes):",
+              msg,
+              "(retrying in 60s)"
+            );
+          }
         }
       } else {
         await this.refreshAllowlistPricesFromJupiterQuote();

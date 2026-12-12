@@ -6,7 +6,8 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { Keypair } from "@solana/web3.js";
+import { Keypair, PublicKey } from "@solana/web3.js";
+import { getAssociatedTokenAddressSync } from "@solana/spl-token";
 import bs58mod from "bs58";
 
 const bs58 = bs58mod.default || bs58mod;
@@ -57,10 +58,23 @@ if (raw) {
   }
 } else {
   console.log("key: WALLET_PRIVATE_KEY empty");
+  const kpPath = (env.WALLET_KEYPAIR_PATH || "").trim();
+  if (kpPath) {
+    const resolved = path.isAbsolute(kpPath) ? kpPath : path.join(ROOT, kpPath);
+    try {
+      const bytes = JSON.parse(fs.readFileSync(resolved, "utf-8"));
+      keypair = Keypair.fromSecretKey(Uint8Array.from(bytes));
+      console.log(`key: loaded from WALLET_KEYPAIR_PATH ${resolved} (${bytes.length} bytes)`);
+    } catch (err) {
+      console.log(`key: cannot load ${resolved}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  } else {
+    console.log("key: WALLET_KEYPAIR_PATH empty too");
+  }
 }
 
 const wallets = [];
-if (keypair) wallets.push(["TRADING WALLET (from private key)", keypair.publicKey.toBase58()]);
+if (keypair) wallets.push(["TRADING / BURNER WALLET (signer)", keypair.publicKey.toBase58()]);
 if (env.DRY_RUN_WALLET_ADDRESS) wallets.push(["DRY_RUN_WALLET_ADDRESS", env.DRY_RUN_WALLET_ADDRESS]);
 if (env.MAIN_PHANTOM_PUBKEY) wallets.push(["MAIN_PHANTOM_PUBKEY", env.MAIN_PHANTOM_PUBKEY]);
 
@@ -98,7 +112,13 @@ for (const [label, addr] of wallets) {
     }).filter((t) => t.amount > 0);
     console.log(`   token accounts with balance: ${tokens.length}${tokens.length ? " -> " + tokens.map((t) => `${t.mint.slice(0, 6)}…=${t.amount}`).join(", ") : ""}`);
     const usdc = tokens.find((t) => t.mint === USDC);
-    console.log(`   USDC ATA: ${usdc ? `present, balance=${usdc.amount}` : "MISSING"}`);
+    const ataAddr = getAssociatedTokenAddressSync(new PublicKey(USDC), new PublicKey(addr));
+    const ataInfo = await rpc("getAccountInfo", [ataAddr.toBase58(), { encoding: "base64" }]);
+    const ataExists = Boolean(ataInfo && ataInfo.value);
+    console.log(
+      `   USDC ATA: ${ataExists ? "present" : "MISSING"} (${ataAddr.toBase58()})` +
+        (ataExists ? `, balance=${usdc ? usdc.amount : 0}` : "")
+    );
   } catch (err) {
     console.log(`   token read failed: ${err instanceof Error ? err.message : String(err)}`);
   }

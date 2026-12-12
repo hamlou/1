@@ -3,6 +3,7 @@ import { DexArbScanner } from "./dex-arb.js";
 import { LiquidationExecutor } from "./executor.js";
 import { TelegramNotifier } from "./notifier.js";
 import { RpcManager } from "./rpc-manager.js";
+import { MODE_CHANGES_LOG, recordMode } from "./mode-guard.js";
 import { PositionScanner } from "./scanner.js";
 
 // Prefix every console line with an ISO timestamp so log events can be lined
@@ -23,6 +24,28 @@ async function main(): Promise<void> {
   const config = loadConfig();
   const rpcManager = new RpcManager(config);
   const notifier = new TelegramNotifier(config);
+
+  // Permanent record of every boot and every DRY_RUN/LIVE transition.
+  const modeRecord = recordMode(config.dryRun, config.liveModeConfirmed);
+  console.log(
+    `[Mode] ${modeRecord.mode} (previous: ${modeRecord.previous ?? "NONE"}, changed: ${modeRecord.changed ? "yes" : "no"}) -> ${MODE_CHANGES_LOG}`
+  );
+
+  // Hard gate: DRY_RUN=false without the human-held phrase refuses to start.
+  if (!config.dryRun && !config.liveModeConfirmed) {
+    const reason = [
+      "DRY_RUN=false was set but LIVE_MODE_CONFIRM_PHRASE is missing or wrong.",
+      "Refusing to start in live mode. Bot is NOT running.",
+      "Set the correct phrase in .env and restart, or set DRY_RUN=true.",
+    ];
+    console.error("\n[Mode] FATAL: " + reason.join(" "));
+    try {
+      await notifier.send("CRITICAL", "LIVE MODE BLOCKED — bot stopped", reason);
+    } catch (e) {
+      console.error("[Mode] Telegram alert failed:", e);
+    }
+    process.exit(1);
+  }
 
   const walletAddress = (
     config.dryRun ? config.simulationPublicKey : config.wallet.publicKey
@@ -48,7 +71,11 @@ async function main(): Promise<void> {
 
   console.log("=================================================================");
   console.log("  Solana Long-Tail Flash Loan Liquidation Bot");
-  console.log(`  Mode:           ${config.dryRun ? "DRY_RUN (Simulation Only - $0 Gas)" : "LIVE EXECUTION"}`);
+  console.log(
+    config.dryRun
+      ? "  Mode:           ** DRY_RUN ** (Simulation Only - $0 Gas)"
+      : "  Mode:           ** LIVE ** (REAL FUNDS AT RISK)"
+  );
   console.log(`  Cluster:        ${config.cluster}`);
   console.log(`  Wallet:         ${walletAddress}`);
   console.log(`  Starting SOL:   ${startingSolBalance.toFixed(6)} SOL`);
@@ -71,6 +98,7 @@ async function main(): Promise<void> {
     minProfitUsd: config.minProfitUsd,
     maxSlippageBps: config.maxSlippageBps,
     maxEquityLossUsd: config.maxEquityLossUsd,
+    mode: config.dryRun ? "DRY_RUN" : "LIVE",
   });
 
   const startedAtMs = Date.now();

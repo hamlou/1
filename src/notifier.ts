@@ -222,7 +222,12 @@ export class TelegramNotifier {
   // Standard Push Alerts (Backward-Compatible API)
   // ---------------------------------------------------------------------------
 
-  public async send(severity: AlertSeverity, title: string, lines: string[]): Promise<void> {
+  public async send(
+    severity: AlertSeverity,
+    title: string,
+    lines: string[],
+    opts?: { rawHtmlLines?: string[] }
+  ): Promise<void> {
     const modeTag = this.dryRun ? "DRY_RUN" : "LIVE";
     const icon = this.iconFor(severity);
     const consoleBody = [`${icon} [${modeTag}] ${title}`, ...lines].join("\n");
@@ -237,6 +242,7 @@ export class TelegramNotifier {
 
     const htmlBody = [
       `${icon} <b>[${escapeHtml(modeTag)}] ${escapeHtml(title)}</b>`,
+      ...(opts?.rawHtmlLines ?? []),
       ...lines.map((l) => escapeHtml(l)),
     ].join("\n");
 
@@ -255,15 +261,27 @@ export class TelegramNotifier {
     minProfitUsd: number;
     maxSlippageBps: number;
     maxEquityLossUsd: number;
+    mode: "LIVE" | "DRY_RUN";
   }): Promise<void> {
-    await this.send("INFO", "Solana Flash Liquidator Started", [
+    await this.send(
+      "INFO",
+      `Solana Flash Liquidator Started — ${params.mode}`,
+      [
       `Wallet: ${params.walletAddress}`,
       `Starting SOL: ${params.startingSol.toFixed(6)} SOL`,
       `Read RPC Pool: ${params.readPoolSize} endpoint(s)`,
-      `Min Profit: $${params.minProfitUsd.toFixed(2)} | Max Slippage: ${(params.maxSlippageBps / 100).toFixed(2)}%`,
-      `Equity Kill-Switch: -$${params.maxEquityLossUsd.toFixed(2)} USD`,
+      `Min Profit: ${params.minProfitUsd.toFixed(2)} | Max Slippage: ${(params.maxSlippageBps / 100).toFixed(2)}%`,
+      `Equity Kill-Switch: -${params.maxEquityLossUsd.toFixed(2)} USD`,
       "Send /start or /menu to open the Interactive Control App.",
-    ]);
+      ],
+      {
+        rawHtmlLines: [
+          params.mode === "LIVE"
+            ? "<b>⚠️ MODE: LIVE — REAL FUNDS AT RISK ⚠️</b>"
+            : "<b>🧪 MODE: DRY_RUN — no funds at risk</b>",
+        ],
+      }
+    );
   }
 
   public async notifySimulation(params: {
