@@ -860,6 +860,7 @@ export class TelegramNotifier {
       `• Skipped: <b>${paper.skippedOver1232Bytes}</b> (&gt;1232B) | <b>${paper.skippedUnprofitableOrReverted}</b> (unprof/rev)\n` +
       (topFailures ? `• Top Failures: <code>${topFailures}</code>\n` : "") +
       `• Honest Paper Profit: <b>$${paper.honestPaperProfitUsd.toFixed(4)}</b> (Virtual Bal: <b>$${paper.virtualCurrentBalanceUsd.toFixed(2)}</b>)\n` +
+      `• Genuine detected wins: <b>${paper.truePaperWins}</b> ($${paper.honestPaperProfitUsd.toFixed(4)}) / Synthetic market-bringer wins: <b>${paper.broughtMarketPaperWins}</b> ($${paper.broughtMarketPaperProfitUsd.toFixed(4)})\n` +
       `• Raw Sim Gross: <code>$${paper.grossSimulatedProfitUsd.toFixed(4)}</code> | Virtual Tips: <code>$${paper.virtualJitoTipsPaidUsd.toFixed(4)}</code>` +
       (marketLines ? `\n<b>By Market</b>\n${marketLines}` : "")
     );

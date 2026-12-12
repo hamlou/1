@@ -1,10 +1,19 @@
 import { ALLOWED_TOKENS, loadConfig } from "./config.js";
 import { DexArbScanner } from "./dex-arb.js";
-import { PaperMarketBringer } from "./paper-bringer.js";
 import { LiquidationExecutor } from "./executor.js";
 import { TelegramNotifier } from "./notifier.js";
 import { RpcManager } from "./rpc-manager.js";
 import { PositionScanner } from "./scanner.js";
+
+// Prefix every console line with an ISO timestamp so log events can be lined
+// up with market moves. This applies to scanner and executor logs too.
+const __stamp = () => new Date().toISOString();
+const __log = console.log.bind(console);
+const __warn = console.warn.bind(console);
+const __error = console.error.bind(console);
+console.log = (...args: unknown[]) => __log(__stamp(), ...args);
+console.warn = (...args: unknown[]) => __warn(__stamp(), ...args);
+console.error = (...args: unknown[]) => __error(__stamp(), ...args);
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -68,7 +77,6 @@ async function main(): Promise<void> {
   const scanner = new PositionScanner(config, rpcManager);
   const executor = new LiquidationExecutor(config, rpcManager, notifier, startingSolBalance);
   const dexArbScanner = new DexArbScanner(config, rpcManager, executor);
-  const paperBringer = new PaperMarketBringer(config, rpcManager, executor);
 
   let running = true;
   let scannerPaused = false;
@@ -149,11 +157,15 @@ async function main(): Promise<void> {
         preStagedCount: summary.preStaged.length,
       });
 
+      if (cycle % 20 === 0) {
+        const split = executor.getWinSplit();
+        console.log(
+          `[Stats] Genuine detected wins: ${split.genuineWins} ($${split.genuineProfitUsd.toFixed(4)}) / Synthetic market-bringer wins: ${split.syntheticWins} ($${split.syntheticProfitUsd.toFixed(4)})`
+        );
+      }
+
       // Non-blocking optional DEX spread scanner hook (disabled by default via DEX_ARB_ENABLED=false)
       dexArbScanner.tick();
-
-      // Paper-mode market bringer: source real Jupiter quotes into a paper win (DRY_RUN only)
-      paperBringer.tick();
 
       // Pre-warm ALTs for near-liquidation (< 1.02 HF) candidates so execution is instant
       if (summary.preStaged.length > 0) {
@@ -175,7 +187,7 @@ async function main(): Promise<void> {
         );
       }
 
-      for (const staged of summary.preStaged) {
+      for (const staged of summary.preStaged.slice(0, 10)) {
         console.log(
           `  [PRE-STAGED] ${staged.protocol} ${staged.targetId} | HF=${staged.healthFactor.toFixed(4)} | ${staged.collateralSymbol}/${staged.debtSymbol}`
         );

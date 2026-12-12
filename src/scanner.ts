@@ -62,7 +62,9 @@ const JUPITER_ORACLE_CACHE_MS = 30_000;
 // rest use their cached price so the scan still finishes inside the interval.
 const JUPITER_ORACLE_REFRESH_PER_SCAN = 6; // Refresh healthy vault oracles every 30s (3s if HF < 1.05)
 const JUPITER_PRICE_CACHE_TTL_MS = 60_000;
-const HOT_WATCHLIST_HF_THRESHOLD = 1 / 0.95; // Within 5% of liquidation threshold
+const HOT_WATCHLIST_HF_THRESHOLD = 1 / 0.89; // Track anything within ~12% of liquidation threshold
+const HOT_PROMOTE_HF = 1.05; // Hot tier: re-priced on every scan
+const COLD_HYDRATE_PER_SCAN = 120; // Near tier: rotated across scans so the whole band stays warm
 const HOT_EVAL_DEBOUNCE_MS = 1500;
 const ACCRUAL_WATCH_MIN_HF = 1.0;
 const ACCRUAL_WATCH_MAX_HF = 1.005;
@@ -109,6 +111,9 @@ interface KaminoMarketState {
   totalIndexedAccounts: number;
   isDiscovering: boolean;
   watchlistPubkeys: Set<Address>;
+  coldWatchlistPubkeys: Set<Address>;
+  coldCursor: number;
+  hasCompletedFullSweep: boolean;
 }
 
 function chunks<T>(items: T[], size: number): T[][] {
@@ -530,7 +535,9 @@ export class PositionScanner {
     enabled.forEach((m, idx) => {
       this.extraKaminoMarketAddresses.push(m.address);
       this.extraKaminoMarketNames.set(m.address, m.name);
-      this.extraKaminoStaggerMs.set(m.address, baseNow + (idx + 1) * 10 * 60_000);
+      // Discovery is already sequenced one market at a time, so no long stagger is needed:
+      // start indexing at boot and let each market finish before the next one starts.
+      this.extraKaminoStaggerMs.set(m.address, baseNow + idx * 1000);
     });
 
     // Log single table (max 30 lines)
@@ -1998,6 +2005,9 @@ export class PositionScanner {
         totalIndexedAccounts: 0,
         isDiscovering: false,
         watchlistPubkeys: new Set<Address>(),
+        coldWatchlistPubkeys: new Set<Address>(),
+        coldCursor: 0,
+        hasCompletedFullSweep: false,
       };
       this.kaminoMarkets.set(marketAddr, created);
       return created;
@@ -2100,11 +2110,14 @@ export class PositionScanner {
             now - s.lastDiscoveryMs > KAMINO_DISCOVERY_INTERVAL_MS
         )
         .sort((a, b) => {
-          // Prefer isolated markets before Main Market when both have never been discovered
+          // Seed the biggest market first: it holds most of the near-liquidation band.
           if (a.lastDiscoveryMs === 0 && b.lastDiscoveryMs === 0) {
             const aMain = a.marketAddress === "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF" ? 1 : 0;
             const bMain = b.marketAddress === "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF" ? 1 : 0;
-            return aMain - bMain;
+            if (aMain !== bMain) return bMain - aMain;
+            const aJlp = a.marketAddress === "DxXdAyU3kCjnyggvHmY5nAwg5cRbbmdyX3npfDMjjMek" ? 1 : 0;
+            const bJlp = b.marketAddress === "DxXdAyU3kCjnyggvHmY5nAwg5cRbbmdyX3npfDMjjMek" ? 1 : 0;
+            return bJlp - aJlp;
           }
           return a.lastDiscoveryMs - b.lastDiscoveryMs;
         });
@@ -2115,14 +2128,18 @@ export class PositionScanner {
         nextToDiscover.isDiscovering = true;
         const instantSnapshot = latestInstant;
         void this.discoverKaminoWatchlist(nextToDiscover, instantSnapshot)
+          .then(() => {
+            nextToDiscover.lastDiscoveryMs = Date.now();
+          })
           .catch((err) => {
+            // Retry a failed sweep in 2 minutes instead of waiting a full hour.
+            nextToDiscover.nextDiscoveryAtMs = Date.now() + 120_000;
             console.warn(
-              `[Scanner:Kamino] Background discovery error (${nextToDiscover.marketAddress.slice(0, 8)}):`,
+              `[Scanner:Kamino] Background discovery error (${nextToDiscover.marketAddress.slice(0, 8)}), retry in 2m:`,
               err instanceof Error ? err.message : String(err)
             );
           })
           .finally(() => {
-            nextToDiscover.lastDiscoveryMs = Date.now();
             nextToDiscover.isDiscovering = false;
             this.kaminoDiscoveryInFlight = false;
             this.persistKaminoWatchlist(true);
@@ -2131,8 +2148,20 @@ export class PositionScanner {
     }
 
     for (const state of loadedStates) {
-      const watchlist = Array.from(state.watchlistPubkeys);
-      obligationsTracked += watchlist.length;
+      const hot = Array.from(state.watchlistPubkeys);
+      const cold = Array.from(state.coldWatchlistPubkeys);
+      obligationsTracked += hot.length + cold.length;
+
+      // Re-price the hot tier fully on every scan, plus a rotating slice of the near tier.
+      const coldSlice: Address[] = [];
+      if (cold.length > 0) {
+        const take = Math.min(COLD_HYDRATE_PER_SCAN, cold.length);
+        for (let i = 0; i < take; i++) {
+          coldSlice.push(cold[(state.coldCursor + i) % cold.length]);
+        }
+        state.coldCursor = (state.coldCursor + take) % cold.length;
+      }
+      const watchlist = [...hot, ...coldSlice];
       if (watchlist.length === 0) continue;
 
       for (const batch of chunks(watchlist, 100)) {
@@ -2142,29 +2171,44 @@ export class PositionScanner {
           const unhealthyLtv = obligation.liquidationLtv().toNumber();
           const totalDebtUsd = obligation.getBorrowedMarketValue().toNumber();
           const hf = ltv > 0 && unhealthyLtv > 0 ? unhealthyLtv / ltv : 99;
+          const obKey = obligation.obligationAddress;
           if (totalDebtUsd >= this.config.minDebtUsd && (lowestHf === null || hf < lowestHf)) {
             lowestHf = hf;
           }
 
           const candidate = this.evaluateKaminoObligation(state, obligation, latestInstant);
-          if (!candidate) {
-            if (totalDebtUsd < this.config.minDebtUsd * 0.5 || ltv < unhealthyLtv * 0.93) {
-              state.watchlistPubkeys.delete(obligation.obligationAddress);
+          if (candidate) {
+            if (candidate.status === "LIQUIDATABLE") {
+              liquidatable.push(candidate);
+            } else {
+              preStaged.push(candidate);
             }
-            continue;
           }
 
-          if (candidate.status === "LIQUIDATABLE") {
-            liquidatable.push(candidate);
+          // Tier maintenance: promote on approach, demote as it drifts away, forget beyond the band.
+          if (totalDebtUsd < this.config.minDebtUsd * 0.5 || hf >= HOT_WATCHLIST_HF_THRESHOLD) {
+            state.watchlistPubkeys.delete(obKey);
+            state.coldWatchlistPubkeys.delete(obKey);
+          } else if (hf < HOT_PROMOTE_HF) {
+            state.watchlistPubkeys.add(obKey);
+            state.coldWatchlistPubkeys.delete(obKey);
           } else {
-            preStaged.push(candidate);
+            state.watchlistPubkeys.delete(obKey);
+            state.coldWatchlistPubkeys.add(obKey);
           }
         }
       }
     }
 
     this.persistKaminoWatchlist();
-    return { obligationsTracked, lowestHf, preStaged, liquidatable };
+    // Hot-watch subscriptions and ALT pre-warm only need the closest few.
+    preStaged.sort((a, b) => a.healthFactor - b.healthFactor);
+    return {
+      obligationsTracked,
+      lowestHf,
+      preStaged: preStaged.slice(0, 40),
+      liquidatable,
+    };
   }
 
   // ---------------------------------------------------------------------------
@@ -2287,12 +2331,22 @@ export class PositionScanner {
       return;
     }
 
+    // A saved slot older than 15 minutes would make the "changed since" sweep blind to
+    // everything that moved meanwhile, so force a full re-index instead.
+    const savedAtMs = typeof parsed.savedAtMs === "number" ? parsed.savedAtMs : 0;
+    const slotStillFresh = savedAtMs > 0 && Date.now() - savedAtMs < 900_000;
+
     let restored = 0;
     for (const [addr, entry] of Object.entries<any>(parsed.markets)) {
       const state = this.kaminoMarkets.get(addr);
       if (!state || !entry) continue;
-      if (typeof entry.lastScannedSlot === "number" && entry.lastScannedSlot > 0) {
+      if (
+        slotStillFresh &&
+        typeof entry.lastScannedSlot === "number" &&
+        entry.lastScannedSlot > 0
+      ) {
         state.lastScannedSlot = entry.lastScannedSlot;
+        state.hasCompletedFullSweep = true;
       }
       if (typeof entry.totalIndexedAccounts === "number") {
         state.totalIndexedAccounts = entry.totalIndexedAccounts;
@@ -2304,7 +2358,14 @@ export class PositionScanner {
           }
         }
       }
-      restored += state.watchlistPubkeys.size;
+      if (Array.isArray(entry.coldPubkeys)) {
+        for (const pk of entry.coldPubkeys) {
+          if (typeof pk === "string" && pk.length > 0) {
+            state.coldWatchlistPubkeys.add(address(pk));
+          }
+        }
+      }
+      restored += state.watchlistPubkeys.size + state.coldWatchlistPubkeys.size;
     }
 
     if (restored > 0) {
@@ -2321,14 +2382,26 @@ export class PositionScanner {
 
     const markets: Record<
       string,
-      { lastScannedSlot?: number; totalIndexedAccounts: number; pubkeys: string[] }
+      {
+        lastScannedSlot?: number;
+        totalIndexedAccounts: number;
+        pubkeys: string[];
+        coldPubkeys: string[];
+      }
     > = {};
     for (const [addr, state] of this.kaminoMarkets.entries()) {
-      if (state.watchlistPubkeys.size === 0 && state.totalIndexedAccounts === 0) continue;
+      if (
+        state.watchlistPubkeys.size === 0 &&
+        state.coldWatchlistPubkeys.size === 0 &&
+        state.totalIndexedAccounts === 0
+      ) {
+        continue;
+      }
       markets[addr] = {
         lastScannedSlot: state.lastScannedSlot,
         totalIndexedAccounts: state.totalIndexedAccounts,
         pubkeys: Array.from(state.watchlistPubkeys),
+        coldPubkeys: Array.from(state.coldWatchlistPubkeys),
       };
     }
 
@@ -2375,7 +2448,10 @@ export class PositionScanner {
         : []),
     ];
 
-    const isIncremental = state.lastScannedSlot !== undefined && state.lastScannedSlot > 0;
+    // The first sweep of a process must read every obligation: an incremental sweep from a
+    // restored slot returns a handful of accounts and leaves the near-liquidation band empty.
+    const isIncremental =
+      state.hasCompletedFullSweep && state.lastScannedSlot !== undefined && state.lastScannedSlot > 0;
     const v2Res = await this.rpcManager.getProgramAccountsV2({
       programId: market.programId.toString(),
       filters,
@@ -2411,15 +2487,31 @@ export class PositionScanner {
     // Process in batches of 100 rotated across the free RPC pool; add hot targets incrementally
     for (let b = 0; b < batches.length; b++) {
       const batch = batches[b];
-      const obligations = await this.fetchAndHydrateObligations(market, batch, instant).catch(
-        (err) => {
+      // Never drop a batch on the first error: retry, then park it in the near
+      // tier so the next cold rotation re-prices it instead of waiting for a
+      // full re-sweep.
+      let obligations: KaminoObligation[] = [];
+      let batchIndexed = false;
+      for (let attempt = 0; attempt < 3 && !batchIndexed; attempt++) {
+        if (attempt > 0) {
+          await new Promise((resolve) => setTimeout(resolve, 500 * attempt));
+        }
+        try {
+          obligations = await this.fetchAndHydrateObligations(market, batch, instant);
+          batchIndexed = true;
+        } catch (err) {
           console.warn(
-            "[Scanner:Kamino] Discovery batch skipped:",
+            `[Scanner:Kamino] Discovery batch retry ${attempt + 1}/3:`,
             err instanceof Error ? err.message : String(err)
           );
-          return [] as KaminoObligation[];
         }
-      );
+      }
+      if (!batchIndexed) {
+        for (const pk of batch) state.coldWatchlistPubkeys.add(pk);
+        console.warn(
+          `[Scanner:Kamino] Discovery batch parked in near tier (${batch.length} accounts).`
+        );
+      }
 
       for (const ob of obligations) {
         const totalBorrowUsd = ob.getBorrowedMarketValue().toNumber();
@@ -2435,7 +2527,11 @@ export class PositionScanner {
 
         // Only track obligations that have at least one eligible collateral + debt pair
         if (this.findBestAllowedKaminoPair(market, ob, this.config.allowExtraMarketTokens && state.isExtraMarket)) {
-          state.watchlistPubkeys.add(ob.obligationAddress);
+          if (hf < HOT_PROMOTE_HF) {
+            state.watchlistPubkeys.add(ob.obligationAddress);
+          } else {
+            state.coldWatchlistPubkeys.add(ob.obligationAddress);
+          }
         }
       }
 
@@ -2448,8 +2544,9 @@ export class PositionScanner {
       await new Promise((resolve) => setTimeout(resolve, batchDelayMs));
     }
 
+    if (!isIncremental) state.hasCompletedFullSweep = true;
     console.log(
-      `[Scanner:Kamino] Discovery complete for ${state.marketAddress.slice(0, 8)}...: ${allPubkeys.length} total accounts, ${state.watchlistPubkeys.size} hot watchlist targets (HF < ${HOT_WATCHLIST_HF_THRESHOLD}).`
+      `[Scanner:Kamino] Discovery complete for ${state.marketAddress.slice(0, 8)}...: ${allPubkeys.length} total accounts, ${state.watchlistPubkeys.size} hot + ${state.coldWatchlistPubkeys.size} near watchlist targets (HF < ${HOT_WATCHLIST_HF_THRESHOLD}).`
     );
   }
 
@@ -2680,7 +2777,7 @@ export class PositionScanner {
     if (ltv <= 0 || unhealthyLtv <= 0) return null;
 
     const healthFactor = unhealthyLtv / ltv;
-    const isNearLiquidation = ltv >= unhealthyLtv * 0.97;
+    const isNearLiquidation = healthFactor <= this.config.nearLiquidationHf;
     const isReady = ltv >= unhealthyLtv;
 
     if (!isNearLiquidation && !isReady) return null;

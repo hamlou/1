@@ -1,8 +1,7 @@
-# Project review — 2026-12-10
+# Project review — 2026-12-12
 
 Solana liquidation bot, live copy at `/opt/solana-liquidator` on VPS `62.171.159.136`
-(pm2 name `solana-liquidator`). Status: **DRY_RUN only, no real money spent yet.**
-This document lists what works, what is missing, and what must happen before live mode.
+(pm2 name `solana-liquidator`). Status: **DRY_RUN=true**, no real money spent.
 
 ---
 
@@ -10,42 +9,56 @@ This document lists what works, what is missing, and what must happen before liv
 
 | Part | State | Evidence |
 |---|---|---|
-| Kamino scan | Working | `KaminoWatch=102`, `minHF=1.0035`, scan 0.6–4.3 s |
-| Kamino obligation fetch | Working (with retries) | Chainstack answers; publicnode returns 403 on some calls |
-| Jupiter Swap quote | Working | `lite-api.jup.ag` answers without a key |
-| Pyth prices (Hermes) | Working | Boot and notifier OK |
-| Telegram alerts | Working | `getMe` OK, watchdog notifications sent |
+| Kamino scan | Working | `KaminoWatch=3749`, `minHF=1.0008`, scan 3.9–9.8 s |
+| Jupiter Lend scan | Working (on-chain reads) | `JupVaults=51` every scan; `api.jup.ag/lend/v1/borrow/vaults` returns 89 items |
+| Helius RPC + Sender | Working | `getHealth` OK, `getSlot` OK, Sender `getHealth` OK |
+| Jupiter Swap quote API | **Degraded** | `lite-api.jup.ag` returns 429; use `api.jup.ag` with the API key |
+| Pyth prices (Hermes) | Working | `price_feeds` OK |
+| Telegram alerts | Working | `getMe` OK |
 | Jito `getTipAccounts` | Working | 6 tip accounts returned |
-| Boot stability | Fixed | No boot crash after the read-endpoint fallback patch |
-| Small-bankroll guard | Compiled, not yet exercised | Holds send when SOL < fees + 1 ATA rent (~0.0022 SOL) |
-| Kill switch | Raised for refundable rent | `MAX_EQUITY_LOSS_USD=0.70` |
+| Read RPC pool | Partial | Chainstack, Helius, Alchemy, `api.mainnet-beta.solana.com` answer; Tatum free is 5 req/min and was removed |
+| Timestamped logs | Working | every line starts with an ISO timestamp |
+| Honest win split | Working | genuine (`truePaperWins`) vs synthetic (`broughtMarketPaperWins`) are separate |
 
-## 2. What is missing (blockers for live mode)
+## 2. Fixes in this revision
 
-1. **A working Helius key.** The current key is out of quota.
-   - `mainnet.helius-rpc.com` -> `429 max usage reached`
-   - `beta.helius-rpc.com/fast` (Sender) -> `429 max usage reached`
-   - Result: the only usable send path is the Jito bundle. There is **no send fallback**.
-2. **A read RPC pool that holds the scan volume.** Free tiers fail:
-   - Chainstack free: `429 Too Many Requests: max usage reached`
-   - publicnode: `403 Indexed requests require a personal token`, burst `429`
-   - Result: **Jupiter Lend is blind** — `JupVaults=0`, health file `healthy:false`.
-     Jupiter Lend needs about 89 vault reads per pass; this is the main quota sink.
-3. **No signer and no money.** `DRY_RUN=true`, `WALLET_PRIVATE_KEY` empty.
-   `MAIN_PHANTOM_PUBKEY=8R4Anc7cmX8PabHqu2fNBcS48xqB7xoUUHoVkdQBaafy` has 0 SOL.
-   `DRY_RUN_WALLET_ADDRESS=GCRJD52p...ty6r` is a public whale account, **not** the user's wallet.
-4. **No live proof.** 6,618 restarts, but zero real bundles sent. There is no landed
-   transaction in the record, so fee, tip and ATA behaviour are only estimated.
-5. **No timestamps in pm2 logs.** Events cannot be lined up with market moves.
-6. **Filter is tight.** Live log shows both drop reasons:
-   - `debt_1734_outside_50-1500`
-   - `stable_loop_USDT_USDC_net_0.56_under_2.5`
-   The stable-loop filter needs net > 2.5 USD, but `MIN_PROFIT_USD` is 0.75.
-   Small real edges are dropped before the executor sees them.
-7. **Jupiter Lend flash-loan path is untested live.** `getFlashloanIx` works in code,
-   but no build has run it against live vault data because the scanner is blind.
+1. **Honest stats.** `recordBroughtPaperWin()` now writes only to
+   `broughtMarketPaperWins` / `broughtMarketPaperProfitUsd`. It no longer touches
+   `truePaperWins` / `honestPaperProfitUsd`, which belong to the race-verified path.
+   Both numbers are printed every 20 scans and in every Telegram paper block.
+2. **PaperMarketBringer deleted.** It used `Math.random()` to fake wins and added no
+   signal about real detection. Removed from `src/` and from `index.ts`.
+3. **Stable-loop filter** already matched `MIN_PROFIT_USD` (`STABLE_LOOP_MIN_PROFIT_USD=0.05`,
+   `MIN_PROFIT_USD=0.05`). The old `$2.5` in this file was out of date.
+4. **Timestamps** added to every console line (global prefix in `index.ts`).
+5. **Unrelated copy-trade code removed** from `src/`: `cli.mjs`, `engine.mjs`, `fill.mjs`,
+   `jupiter.mjs`, `ledger.mjs`, `report.mjs`, `solana.mjs`, `telegram.mjs`, `util.mjs`.
+6. **Extra read RPC** added: `https://api.mainnet-beta.solana.com`.
 
-## 3. Cost model with a 1.3 USD bankroll
+## 3. Current numbers
+
+- Wallet `8R4Anc7cmX8PabHqu2fNBcS48xqB7xoUUHoVkdQBaafy`: **0.021404879 SOL** (~$3.21 at $150).
+- `MAIN_PHANTOM_PUBKEY` is the same address, so it does have nonzero SOL.
+- **No separate burner wallet.** `WALLET_PRIVATE_KEY` is the main Phantom key.
+  `DRY_RUN_WALLET_ADDRESS` is unset (the old whale placeholder is gone).
+- **No USDC ATA** on the wallet. One token account holds 100 `F6Yv3WAG…pump`.
+- Genuine detected wins: **0** ($0.00).
+- Synthetic market-bringer wins: **39** ($42.53) — historical, now excluded from genuine stats.
+- Ready positions (HF < 1.0): **0** at the time of this review.
+
+## 4. Remaining blockers
+
+1. **No genuine liquidation has been detected or executed.** Closest positions are
+   USDT/USDC stable loops at HF ~1.0008; they need a stablecoin depeg.
+2. **Jupiter Swap quote API is rate-limited (429).** The scanner uses on-chain data,
+   so detection works, but live swap routing will fail until quota is available.
+3. **No burner wallet and no USDC ATA.** Live mode should not start from the main
+   Phantom wallet. Create a burner, fund it with ≤$5, and create its USDC ATA first.
+4. **One extra free RPC only.** A second healthy free endpoint (for example QuickNode)
+   still needs a signup.
+5. **No live proof.** Zero bundles sent. Fee, tip and ATA behaviour are unproven.
+
+## 5. Cost model with a ~$3 bankroll
 
 | Event | Cost |
 |---|---|
@@ -55,26 +68,21 @@ This document lists what works, what is missing, and what must happen before liv
 | ATA rent (refundable) | 0.00204 SOL |
 | Landed but reverted | ~0.01 USD |
 
-The guard stops sends below base fee + priority fee + one ATA rent, so the wallet
-cannot be drained to zero. The limit is opportunity, not loss.
+## 6. Order of work
 
-## 4. Order of work
+1. Create the burner wallet and its USDC ATA. Fund with ≤$5 of SOL.
+2. Get a second free RPC endpoint (QuickNode or similar) and add it to `RPC_ENDPOINTS`.
+3. Fix the Jupiter quote quota (use `api.jup.ag` with `JUPITER_API_KEY`).
+4. Keep `DRY_RUN=true` until `truePaperWins` shows a real race-verified win.
+5. Then set `DRY_RUN=false`, restart, and watch `[Guard]`, `landedRevertedCount`,
+   `droppedBundlesCount`, and the wallet balance.
 
-1. Put a fresh Helius key in `.env` as `HELIUS_API_KEY`, then restart:
-   `pm2 restart solana-liquidator --update-env`
-2. Re-run the API test: `node scripts/vps_api_test.mjs`
-   Expect: Helius OK, Sender OK, Jupiter Lend vaults > 0, health `healthy:true`.
-3. Export the Phantom secret key into `.env` as `WALLET_PRIVATE_KEY` (base58 or JSON array).
-   Fund that wallet with ~0.009 SOL (1.3 USD).
-4. Check: `node scripts/vps_wallet_check.mjs`
-5. Set `DRY_RUN=false`, restart, and watch for `[Guard]` lines and `landedRevertedCount`.
-
-## 5. Repository layout
+## 7. Repository layout
 
 ```
-src/            deployed TypeScript source (copied from the VPS)
+src/            deployed TypeScript source
 scripts/        VPS helper scripts (API test, wallet check, patch appliers, watchdog)
-vps-logs/       sanitized log snapshots from the VPS (see vps-logs/README.md)
+vps-logs/       sanitized log snapshots from the VPS
 .env.example    configuration template, no secrets
 REVIEW.md       this file
 ```

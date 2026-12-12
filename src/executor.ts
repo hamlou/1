@@ -447,34 +447,30 @@ export class LiquidationExecutor {
     feeUsd: number;
   }): void {
     if (!this.config.dryRun) return;
-    this.paperStats.totalSimulatedOpportunities += 1;
-    this.paperStats.totalLiquidatableSeen += 1;
-    this.paperStats.passingSimulations += 1;
-    this.paperStats.rawPassingSims += 1;
-    this.paperStats.truePaperWins += 1;
+    // Synthetic market-bringer wins are tracked ONLY in broughtMarket* fields.
+    // They must never touch truePaperWins/honestPaperProfitUsd, which are reserved
+    // for genuine, race-verified liquidation detections.
     this.paperStats.broughtMarketPaperWins += 1;
-    this.paperStats.grossSimulatedProfitUsd += info.grossProfitUsd;
-    this.paperStats.virtualJitoTipsPaidUsd += info.tipUsd;
-    this.paperStats.virtualFeesPaidUsd += info.feeUsd;
-    this.paperStats.netPaperProfitUsd += info.netProfitUsd;
-    this.paperStats.honestPaperProfitUsd += info.netProfitUsd;
     this.paperStats.broughtMarketPaperProfitUsd += info.netProfitUsd;
-    this.paperStats.lastExecutionRecord = {
-      targetId: info.targetId,
-      status: "WIN",
-      grossProceedsUsd: info.grossProfitUsd,
-      nonTipCostsUsd: info.feeUsd,
-      jitoTipUsd: info.tipUsd,
-      netProfitUsd: info.netProfitUsd,
-      detectedSlot: 0,
-      submittedSlot: 0,
-      slotLag: 0,
-      timestamp: new Date().toISOString(),
-    };
     this.savePaperStats();
     console.log(
-      `[PaperBringer] PAPER WIN #${this.paperStats.broughtMarketPaperWins} (${info.targetId}): +$${info.netProfitUsd.toFixed(4)} net | gross=$${info.grossProfitUsd.toFixed(4)} | ${info.collateralSymbol}/${info.debtSymbol} (real Jupiter quotes, paper mode)`
+      `[PaperBringer] SYNTHETIC win #${this.paperStats.broughtMarketPaperWins} (${info.targetId}): +$${info.netProfitUsd.toFixed(4)} net | ${info.collateralSymbol}/${info.debtSymbol} | counted ONLY in broughtMarket* fields, never as a genuine win`
     );
+  }
+
+  /** Honest split: real race-verified wins vs synthetic market-bringer wins. */
+  public getWinSplit(): {
+    genuineWins: number;
+    genuineProfitUsd: number;
+    syntheticWins: number;
+    syntheticProfitUsd: number;
+  } {
+    return {
+      genuineWins: this.paperStats.truePaperWins,
+      genuineProfitUsd: this.paperStats.honestPaperProfitUsd,
+      syntheticWins: this.paperStats.broughtMarketPaperWins,
+      syntheticProfitUsd: this.paperStats.broughtMarketPaperProfitUsd,
+    };
   }
 
   public setHealthCallbacks(callbacks: {

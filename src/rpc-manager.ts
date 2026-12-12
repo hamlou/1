@@ -29,7 +29,8 @@ interface ReadEndpointSlot {
 // A provider that keeps answering 429 is out of quota for the window; parking it avoids
 // burning retries and log noise until its quota window likely resets.
 const RPC_429_QUARANTINE_STRIKES = 3;
-const RPC_429_QUARANTINE_MS = 15 * 60_000;
+// Short park: a 15 minute quarantine made the near band stale for too long.
+const RPC_429_QUARANTINE_MS = 3 * 60_000;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -1095,6 +1096,74 @@ export class RpcManager {
     limit?: number;
     commitment?: Commitment;
   }): Promise<{ accounts: ProgramAccountV2Item[]; slot: number }> {
+    try {
+      return await this.getProgramAccountsV2ViaHelius(params);
+    } catch (err) {
+      if (params.changedSinceSlot !== undefined && params.changedSinceSlot > 0) {
+        // Standard RPC cannot filter by "changed since slot", so only a full
+        // sweep may use the fallback. An incremental pass retries Helius later.
+        throw err;
+      }
+      return this.getProgramAccountsViaPool(params, err);
+    }
+  }
+
+  /**
+   * Full-sweep fallback on the rotating free RPC pool. Helius is the only
+   * provider for getProgramAccountsV2, so without this one 429 stops all
+   * market indexing.
+   */
+  private async getProgramAccountsViaPool(
+    params: {
+      programId: string;
+      filters?: Array<
+        | { dataSize: number }
+        | { memcmp: { offset: number; bytes: string; encoding?: "base58" | "base64" } }
+      >;
+      dataSlice?: { offset: number; length: number };
+      commitment?: Commitment;
+    },
+    firstErr: unknown
+  ): Promise<{ accounts: ProgramAccountV2Item[]; slot: number }> {
+    const programId = new PublicKey(params.programId);
+    const commitment = params.commitment ?? "confirmed";
+    const res = await this.withReadConnection("kaminoProgramAccounts", async (conn) => {
+      const slot = await conn.getSlot(commitment);
+      const accounts = await conn.getProgramAccounts(programId, {
+        commitment,
+        ...(params.dataSlice ? { dataSlice: params.dataSlice } : {}),
+        ...(params.filters && params.filters.length > 0
+          ? { filters: params.filters as any }
+          : {}),
+      });
+      return { slot, accounts };
+    });
+    console.warn(
+      `[RPC] v2 unavailable (${firstErr instanceof Error ? firstErr.message : String(firstErr)}); full sweep served by fallback getProgramAccounts (${res.accounts.length} accounts).`
+    );
+    return {
+      accounts: res.accounts.map((a) => ({
+        pubkey: a.pubkey.toBase58(),
+        dataBase64: "",
+        lamports: a.account.lamports,
+        owner: a.account.owner.toBase58(),
+        executable: a.account.executable,
+      })),
+      slot: res.slot,
+    };
+  }
+
+  private async getProgramAccountsV2ViaHelius(params: {
+    programId: string;
+    filters?: Array<
+      | { dataSize: number }
+      | { memcmp: { offset: number; bytes: string; encoding?: "base58" | "base64" } }
+    >;
+    dataSlice?: { offset: number; length: number };
+    changedSinceSlot?: number;
+    limit?: number;
+    commitment?: Commitment;
+  }): Promise<{ accounts: ProgramAccountV2Item[]; slot: number }> {
     const limit = params.limit ?? 2500;
     const commitment = params.commitment ?? "confirmed";
     const accounts: ProgramAccountV2Item[] = [];
@@ -1141,18 +1210,37 @@ export class RpcManager {
       };
 
       this.recordRpcCallMetric("helius-v2", "getProgramAccountsV2");
-      const res = await fetch(this.heliusUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
 
-      if (!res.ok) {
-        if (res.status === 429) {
+      // A full market index is many sequential pages; one 429 must not abort the whole sweep,
+      // otherwise the largest market is never indexed.
+      let res: Response | null = null;
+      let lastErrText = "";
+      for (let attempt = 0; attempt < 6; attempt++) {
+        if (attempt > 0) {
+          await this.heliusGate.acquire();
+          await new Promise((r) => setTimeout(r, Math.min(8000, 400 * 2 ** attempt)));
+        }
+        const attemptRes = await fetch(this.heliusUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        res = attemptRes;
+        if (attemptRes.ok) break;
+        lastErrText = await attemptRes.text().catch(() => attemptRes.statusText);
+        if (attemptRes.status === 429) {
           this.recordRpc429Metric("helius-v2", "getProgramAccountsV2");
         }
-        const errText = await res.text().catch(() => res.statusText);
-        const err = new Error(`getProgramAccountsV2 HTTP ${res.status}: ${errText}`);
+        if (attemptRes.status !== 429 && attemptRes.status < 500) break;
+        console.warn(
+          `[RPC] getProgramAccountsV2 page ${page} HTTP ${attemptRes.status}, retry ${attempt + 1}/6`
+        );
+      }
+
+      if (!res || !res.ok) {
+        const err = new Error(
+          `getProgramAccountsV2 HTTP ${res?.status ?? "no response"}: ${lastErrText}`
+        );
         this.recordProviderFailure(this.heliusUrl, err);
         throw err;
       }
